@@ -168,4 +168,4 @@
 | Survey on Evaluation of LLM-based Agents | 提供了评估的五视角分类，并明确指出 cost-efficiency / safety / robustness 三处空白 —— 本项目的 5.4–5.6 节就是填这三个坑 |
 | Towards Long-Horizon Agents | 提供了 "外部 Harness Engineering × 内部 Model Optimization" 的二分 —— 用来说明为什么本项目只做 Harness 侧、不做训练 |
 
-**两篇都只用作"维度检查表"，不作为实现方法，也不写进简历。**
+**两篇都只用作"维度检查表"，不作为实现方法。**

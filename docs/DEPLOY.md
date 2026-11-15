@@ -1,6 +1,6 @@
 # 部署手册（公网）
 
-> 目标：让面试官点开链接就能用，而不是只看 GitHub 代码。
+> 目标：让访问者点开链接就能用，而不是只看 GitHub 代码。
 > 本机已跑通（`docs/PROGRESS.md` 的「验收结果」），这里只写服务器上要做的事。
 
 ---
@@ -167,7 +167,7 @@ curl -sN -X POST http://127.0.0.1:8000/qa/ask/stream \
 
 ```bash
 # README 顶部加一行
-echo "在线演示：http://<公网IP>:8000 （访问口令见简历/私信）" >> README.md
+echo "在线演示：http://<公网IP>:8000 （访问口令见 README）" >> README.md
 ```
 
 ---
