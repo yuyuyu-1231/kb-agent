@@ -142,6 +142,47 @@ def test_truncate_does_not_touch_short_output() -> None:
     assert result.messages[0]["content"] == "short"
 
 
+def test_truncate_skips_retrieval_json_so_level2_can_shrink() -> None:
+    """回归：一级不能把检索结果的 JSON 截成非法字符串。
+
+    曾经的行为：8 条 chunk 的 JSON 超过 2000 字符 → 一级按字符截断 →
+    二级 json.loads 失败 → 整条降级链路断掉（只剩三级/四级）。
+    现在一级跳过可解析的 JSON 数组，留给二级按分数丢弃低分片段。
+    """
+    cm = ContextManager(budget=300, tool_result_max_chars=100,
+                        retrieval_keep_steps=(3, 1))
+    msgs = [
+        {"role": "user", "content": "问题"},
+        {"role": "assistant", "content": None, "tool_calls": [make_tool_call("c1")]},
+        {"role": "tool", "tool_call_id": "c1", "content": make_retrieval_content(5, 200)},
+    ]
+
+    result = cm.fit(msgs)
+
+    content = next(m for m in result.messages if m["role"] == "tool")["content"]
+    assert "已按相关度丢弃" in content, "二级必须能拿到可解析的 JSON"
+    payload = json.loads(content.split("\n[")[0])
+    assert len(payload) == 3
+
+
+def test_agent_loop_wires_tool_result_max_chars() -> None:
+    """回归：TOOL_RESULT_MAX_CHARS 必须真的传进 ContextManager。
+
+    以前 AgentLoop 只传 budget，配置项存在但改 .env 不生效
+    （默认值恰好相同，所以看不出来）。
+    """
+    from harness.loop import AgentLoop
+    from harness.tools import ToolRegistry
+
+    loop = AgentLoop(
+        llm=None,  # 只验构造参数传递，不跑循环
+        registry=ToolRegistry(),
+        tool_result_max_chars=321,
+    )
+
+    assert loop.context.tool_result_max_chars == 321
+
+
 # --------------------------------------------------------------------------- #
 # 第 2 级：检索结果按相关度降级
 # --------------------------------------------------------------------------- #
@@ -162,6 +203,29 @@ def test_shrink_retrieval() -> None:
     assert len(payload) < 5, "低分片段应被丢弃"
     # 保留的必须是最前面的（高分）片段
     assert payload[0]["score"] == 0.9
+
+
+def test_shrink_retrieval_can_run_two_steps() -> None:
+    """回归：top3 → top1 要能连续执行。
+
+    曾经的行为：第一次裁剪把「已丢弃」标记拼在 JSON 后面，
+    第二次 json.loads 直接失败，(3, 1) 退化成只做 top3。
+    """
+    cm = ContextManager(budget=1500, tool_result_max_chars=5000,
+                        retrieval_keep_steps=(3, 1))
+    msgs: list[dict[str, Any]] = []
+    for i in range(5):
+        msgs.extend(make_turn(i, n_chunks=8, chunk_len=300))
+
+    result = cm.fit(msgs)
+
+    assert any("top3" in a for a in result.actions), result.actions
+    assert any("top1" in a for a in result.actions), result.actions
+
+    # 每条检索结果最终只保留 1 个 chunk，且仍然是合法 JSON（标记在尾部）
+    for msg in (m for m in result.messages if m["role"] == "tool"):
+        payload = json.loads(msg["content"].split("\n[")[0])
+        assert len(payload) == 1
 
 
 def test_shrink_skips_non_retrieval_tools() -> None:

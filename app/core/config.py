@@ -14,6 +14,7 @@ from __future__ import annotations
 
 from functools import lru_cache
 from pathlib import Path
+from typing import Any
 
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -70,6 +71,44 @@ class Settings(BaseSettings):
     # 每 IP 每分钟请求上限。只在 access_token 非空时生效 ——
     # 因为它是用来防“拿到口令之后滥用”和“暴力猜口令”的。
     rate_limit_per_minute: int = 60
+
+    # ---- 限流后端 ----
+    # process（默认）| redis
+    #
+    # 为什么默认必须是 process：和 DB_BACKEND 默认 sqlite 同理。
+    # 200+ 个测试和本地开发不能依赖一个必须起容器的服务。
+    # 部署时由 compose 里的 environment 显式覆盖成 redis。
+    rate_limit_backend: str = "process"
+
+    # Redis 连接。只在 rate_limit_backend=redis 时读取。
+    redis_url: str = ""
+    # key 前缀：限流键形如 `kb:rl:10.0.0.1`。
+    # 区分用途/环境靠它，不要靠猜 key 的名字。
+    redis_prefix: str = "kb"
+    # 连接/读写超时（秒）。限流在请求入口，是热路径 ——
+    # 宁可快速降级到进程内，也不要让每个请求多等几秒。
+    redis_timeout: float = 0.5
+
+    # ---- MCP 外部工具源 ----
+    # 默认关闭：本地开发和 216 个测试不需要额外子进程。
+    # 开启后 app 会在 lifespan 里连 MCP server，把它的工具并进 ToolRegistry。
+    #
+    # mcp_servers 是 JSON 数组（pydantic-settings 会自动 json.loads）：
+    #   [{"alias":"hr","args":["scripts/mock_hr_mcp.py"],
+    #     "allowlist":["hr.get_leave_balance"]}]
+    #
+    # 字段说明：
+    #   alias      本地短名，决定暴露名 mcp__{alias}__xxx，也进 trace
+    #   command    缺省用当前解释器（venv 的 python）
+    #   args       启动参数；相对路径基于 cwd
+    #   cwd        缺省项目根
+    #   env        额外环境变量（会与当前进程环境合并）
+    #   allowlist  远端原名列表；为空中则全挂（工具太多会挤占上下文）
+    mcp_enabled: bool = False
+    mcp_servers: list[dict[str, Any]] = []
+    # 单次 MCP 工具调用超时。与 ToolSpec.timeout 对齐，
+    # 比内核直接 cancel 更容易拿到服务端的错误上下文。
+    mcp_tool_timeout: float = 30.0
 
     # ---- 数据库后端 ----
     # sqlite（默认）| mysql

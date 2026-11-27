@@ -110,7 +110,7 @@ def registry() -> ToolRegistry:
             "score": 0.83,
         }]
 
-    @reg.tool
+    @reg.tool(result_kind="ticket")
     async def create_ticket(title: str, category: str, priority: str) -> dict:
         """创建工单。
 

@@ -80,6 +80,13 @@ async def health(
     if not db_ready:
         problems.append(f"存储不可用（{db_backend}）")
 
+    # 限流后端降级：Redis 熔了会自动回退进程内，服务照常，
+    # 但多 worker 时额度会变成 N 倍 —— 这是运维必须知道的事，
+    # 不能只默默写在日志里。
+    limiter_ready = bool(getattr(request.app.state, "rate_limiter_ready", True))
+    if not limiter_ready:
+        problems.append("限流降级（Redis 不可用，已回退进程内）")
+
     return HealthResponse(
         status="ok" if (ready and db_ready) else "degraded",
         chunks=chunks,

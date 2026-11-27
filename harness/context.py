@@ -119,6 +119,27 @@ def _tool_name_map(messages: list[dict[str, Any]]) -> dict[str, str]:
     return mapping
 
 
+# 二级裁剪拼在 JSON 后面的提示。
+# 为什么要单独定义：裁剪是**可重复执行**的（top3 → top1），
+# 第二次必须能先把这个尾巴去掉再解析，否则「已丢弃」的文案会把 JSON 变成非法串。
+_RETRIEVAL_MARKER = "\n[已按相关度丢弃"
+
+
+def parse_retrieval_content(content: str) -> list[Any] | None:
+    """解析检索结果（容忍尾部已存在的裁剪标记）。
+
+    返回 None 表示「不是可解析的 chunk 列表」：
+      - 非 JSON（比如 read_document_page 的纯文本）
+      - JSON 但不是数组
+    """
+    raw = content.split(_RETRIEVAL_MARKER, 1)[0]
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return None
+    return data if isinstance(data, list) else None
+
+
 # --------------------------------------------------------------------------- #
 # 结果
 # --------------------------------------------------------------------------- #
@@ -217,6 +238,11 @@ class ContextManager:
 
         标记不能省。模型如果不知道自己看到的是残缺内容，会基于半截信息
         给出自信的错误答案；打了标记它才有机会改用 read_document_page 精读。
+
+        **结构化检索结果例外**：JSON 数组不能按字符截。
+        截断后它是非法 JSON，第二级 `_shrink_retrieval` 的 json.loads 直接失败，
+        整条降级链路就断了（实测：默认 2000 字符下，8 条 chunk 必然触发）。
+        这类结果应该按**条数**丢低分，而不是按字符切——那才是真正的低损。
         """
         changed = 0
         for msg in messages:
@@ -225,6 +251,11 @@ class ContextManager:
             content = msg.get("content")
             if not isinstance(content, str) or len(content) <= self.tool_result_max_chars:
                 continue
+
+            # 先判断是不是可解析的 JSON 数组（检索结果），是就留给第二级
+            if content.lstrip().startswith("[") and parse_retrieval_content(content) is not None:
+                continue
+
             original_len = len(content)
             msg["content"] = (
                 content[: self.tool_result_max_chars]
@@ -249,16 +280,13 @@ class ContextManager:
             content = msg.get("content")
             if not isinstance(content, str):
                 continue
-            try:
-                data = json.loads(content)
-            except (ValueError, TypeError):
-                continue
-            if not isinstance(data, list) or len(data) <= keep:
+            data = parse_retrieval_content(content)
+            if data is None or len(data) <= keep:
                 continue
             dropped = len(data) - keep
             msg["content"] = (
                 json.dumps(data[:keep], ensure_ascii=False, default=str)
-                + f"\n[已按相关度丢弃 {dropped} 条低分片段]"
+                + f"{_RETRIEVAL_MARKER} {dropped} 条低分片段]"
             )
             changed += 1
         return changed

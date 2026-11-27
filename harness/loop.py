@@ -47,7 +47,7 @@ from typing import Any, AsyncIterator, Awaitable, Callable, Protocol, runtime_ch
 from .context import ContextManager
 from .guard import Guard, StopReason
 from .memory import SessionMemory
-from .tools import ToolRegistry, ToolResult
+from .tools import ToolRegistry, ToolResult, ToolSpec
 from .trace import Tracer
 
 
@@ -245,6 +245,30 @@ class AgentResult:
 
 
 # --------------------------------------------------------------------------- #
+# 小工具
+# --------------------------------------------------------------------------- #
+
+def _step_extra(
+    spec: ToolSpec | None,
+    citations: "CitationRegistry",
+    *,
+    has_citations: bool,
+) -> dict[str, Any]:
+    """trace 的可选字段。
+
+    抽出来是因为 step() 的 extra 只能传一个 dict：
+    引用数和工具来源都要记时，不能互相覆盖。
+    """
+    extra: dict[str, Any] = {}
+    if has_citations:
+        extra["citations_total"] = len(citations)
+    if spec is not None and spec.source != "local":
+        # 远程工具的 provenance：出问题时一眼看出是哪个 MCP server。
+        extra["tool_source"] = spec.source
+    return extra
+
+
+# --------------------------------------------------------------------------- #
 # 默认文案
 # --------------------------------------------------------------------------- #
 
@@ -315,6 +339,7 @@ class AgentLoop:
         artifact_dir: Path | str | None = None,
         max_steps: int = 6,
         token_budget: int = 30000,
+        tool_result_max_chars: int = 2000,
         repeat_threshold: int = 2,
         tracer_factory: Callable[[], Tracer] | None = None,
     ) -> None:
@@ -322,7 +347,10 @@ class AgentLoop:
         self.registry = registry
         self.system_prompt = system_prompt
         self.memory = memory
-        self.context = context or ContextManager(budget=token_budget)
+        self.context = context or ContextManager(
+            budget=token_budget,
+            tool_result_max_chars=tool_result_max_chars,
+        )
         self.trace_dir = Path(trace_dir) if trace_dir else None
         self.artifact_dir = Path(artifact_dir) if artifact_dir else None
         self.max_steps = max_steps
@@ -500,22 +528,24 @@ class AgentLoop:
                         "tool_call_id": tool_call.id,
                         "content": result.to_message_content(),
                     })
+                    step_extra = _step_extra(
+                        spec, citation_registry, has_citations=has_citations
+                    )
                     tracer.step(
                         tool=tool_call.name,
                         args=tool_call.arguments,
                         ok=result.ok,
                         latency_ms=result.latency_ms,
                         observation=result.content if result.ok else result.error,
-                        extra={"citations_total": len(citation_registry)}
-                        if has_citations else None,
+                        extra=step_extra or None,
                     )
 
-                    # ⑧ 工单号
-                    if (
-                        result.ok
-                        and not has_citations
-                        and tool_call.name == "create_ticket"
-                    ):
+                    # ⑧ 结果语义：由 ToolSpec.result_kind 声明，不再硬编码工具名。
+                    #
+                    # 以前写的是 `tool_call.name == "create_ticket"`，
+                    # 一旦工单工具改名、或者由外部 MCP server 提供，
+                    # 工单号就会默默丢失（回答里没有单号，但没人报错）。
+                    if result.ok and spec is not None and spec.result_kind == "ticket":
                         ticket_id = self._extract_ticket_id(result.content)
 
                 if halted:
@@ -778,7 +808,7 @@ class AgentLoop:
 
     @staticmethod
     def _extract_ticket_id(content: str) -> str | None:
-        """从 create_ticket 的返回里取工单号。"""
+        """从 `result_kind="ticket"` 的工具返回里取工单号。"""
         try:
             data = json.loads(content)
         except (json.JSONDecodeError, TypeError):

@@ -41,7 +41,7 @@ Priority = Literal["P0", "P1", "P2", "P3"]
 def register_ticket_tools(registry: ToolRegistry, store: TicketStore) -> None:
     """把工单能力注册到工具表。"""
 
-    @registry.tool(timeout=10)
+    @registry.tool(timeout=10, result_kind="ticket")
     async def create_ticket(
         title: str,
         category: Category,

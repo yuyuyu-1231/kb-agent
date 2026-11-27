@@ -16,12 +16,17 @@ from __future__ import annotations
 import asyncio
 import inspect
 import json
+import re
 import time
 import typing
 from dataclasses import dataclass, field
-from typing import Any, Callable
+from typing import Any, Awaitable, Callable
 
 from pydantic import BaseModel, ValidationError, create_model
+
+# OpenAI function name 的硬约束：字母/数字/下划线/连字符，最长 64。
+# 两个地方要用：本地注册（防御名字写错）和远程注册（MCP 名字可能带点号）。
+_TOOL_NAME_RE = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
 
 
 # --------------------------------------------------------------------------- #
@@ -61,12 +66,21 @@ class ToolSpec:
     description: str
     parameters: dict[str, Any]        # 清洗后的 JSON Schema
     func: Callable[..., Any]
-    validator: type[BaseModel]        # 动态生成的 pydantic 模型
+    # 本地工具：动态生成的 pydantic 模型；
+    # 远程工具：None（schema 在远端，由 MCP server 自己校验）
+    validator: type[BaseModel] | None
     timeout: float = 30.0
     is_async: bool = False
     # 返回的列表是否应当被当作「引用候选」：loop 会给每条分配全局稳定编号。
     # 用它而不是在 loop 里硬编码工具名，避免内核层依赖应用层的命名。
     citation_aware: bool = False
+    # 工具来源：local（本地函数）/ mcp:{alias}。
+    # trace 用它标 provenance，出问题能一眼看出是本地实现还是外部 server。
+    source: str = "local"
+    # 结果语义。loop 用它**在不硬编码工具名的前提下**决定后处理：
+    #   "ticket" → 从返回 JSON 里提取 ticket_id
+    # 以后加新语义只改工具注册处，不改内核。
+    result_kind: str = ""
 
 
 # --------------------------------------------------------------------------- #
@@ -208,11 +222,12 @@ class ToolRegistry:
         name: str | None = None,
         timeout: float = 30.0,
         citation_aware: bool = False,
+        result_kind: str = "",
     ) -> Any:
         """装饰器。同时支持 @registry.tool 和 @registry.tool(timeout=15)。"""
         def decorator(func: Callable[..., Any]) -> Callable[..., Any]:
             self.register(func, name=name, timeout=timeout,
-                          citation_aware=citation_aware)
+                          citation_aware=citation_aware, result_kind=result_kind)
             return func
 
         if fn is not None:
@@ -226,9 +241,16 @@ class ToolRegistry:
         name: str | None = None,
         timeout: float = 30.0,
         citation_aware: bool = False,
+        result_kind: str = "",
     ) -> ToolSpec:
         """解析函数签名，生成 JSON Schema，登记到表中。"""
         tool_name = name or fn.__name__
+
+        if not _TOOL_NAME_RE.fullmatch(tool_name):
+            raise ValueError(
+                f"非法工具名: {tool_name!r}。"
+                f"OpenAI 只接受 [A-Za-z0-9_-] 且不超过 64 字符。"
+            )
 
         if tool_name in self._tools:
             raise ValueError(f"工具名重复注册: {tool_name}")
@@ -291,8 +313,59 @@ class ToolRegistry:
             timeout=timeout,
             is_async=inspect.iscoroutinefunction(fn),
             citation_aware=citation_aware,
+            result_kind=result_kind,
         )
         self._tools[tool_name] = spec
+        return spec
+
+    def register_remote(
+        self,
+        *,
+        name: str,
+        description: str,
+        parameters: dict[str, Any],
+        caller: Callable[[dict[str, Any]], Awaitable[ToolResult]],
+        timeout: float = 30.0,
+        citation_aware: bool = False,
+        source: str = "mcp",
+        result_kind: str = "",
+    ) -> ToolSpec:
+        """登记一个**远程工具**（MCP server 提供的）。
+
+        和 register() 的区别：
+
+        - 没有函数签名可反射，schema 由远端给；
+        - 没有本地 pydantic 模型（validator=None），参数校验交给远端；
+        - caller 收一个 args dict、返回 ToolResult（不拆 kwargs）——
+          因为远端工具的参数名是动态的，拆 kwargs 没有意义，还会限制命名。
+
+        `name` 必须是规范化后的名字（见 harness/mcp.exposed_tool_name）：
+        这里校验一次，**宁可启动时炸，也不要在请求时 400** ——
+        一个非法名字会让整批 tools 参数被网关拒绝，连本地工具一起用不了。
+        """
+        if not _TOOL_NAME_RE.fullmatch(name):
+            raise ValueError(
+                f"非法工具名: {name!r}。先过一遍 exposed_tool_name() 再注册。"
+            )
+        if name in self._tools:
+            raise ValueError(f"工具名重复注册: {name}")
+
+        async def _invoke(**kwargs: Any) -> ToolResult:
+            return await caller(kwargs)
+
+        spec = ToolSpec(
+            name=name,
+            description=description,
+            parameters=parameters or {"type": "object", "properties": {}},
+            func=_invoke,
+            validator=None,
+            timeout=timeout,
+            is_async=True,
+            citation_aware=citation_aware,
+            source=source,
+            result_kind=result_kind,
+        )
+        self._tools[name] = spec
         return spec
 
     # ---------------------------------------------------------------- 查询
@@ -317,6 +390,18 @@ class ToolRegistry:
 
     def names(self) -> list[str]:
         return list(self._tools)
+
+    def specs(self) -> list[ToolSpec]:
+        """按注册顺序返回完整的工具定义。
+
+        和 `schemas()` 的区别：schemas() 是给 OpenAI function calling 的
+        **包装格式**（外面多一层 type/function），这里给的是原始 ToolSpec。
+
+        MCP Server 需要 name / description / parameters 三样东西，
+        但不要 OpenAI 那层包装 —— 所以不能复用 schemas()，也不该把
+        “怎么给模型看”和“怎么对外暴露”混成一个方法。
+        """
+        return list(self._tools.values())
 
     def get(self, name: str) -> ToolSpec | None:
         return self._tools.get(name)
@@ -350,25 +435,37 @@ class ToolRegistry:
             )
 
         # 1) 参数校验：失败时把 pydantic 原文回喂，模型能看懂哪个字段错、要什么类型
-        try:
-            validated = spec.validator(**args)
-        except ValidationError as exc:
-            return ToolResult(
-                ok=False,
-                error=f"参数校验失败:\n{exc}",
-                meta={"tool": name, "raw_args": args},
-                latency_ms=elapsed_ms(),
-            )
-        except TypeError as exc:
-            # args 不是 dict，或字段名完全对不上
-            return ToolResult(
-                ok=False,
-                error=f"参数无法绑定: {exc}",
-                meta={"tool": name, "raw_args": args},
-                latency_ms=elapsed_ms(),
-            )
-
-        kwargs = validated.model_dump()
+        #
+        #    远程工具跳过这一步：schema 在远端，本地没有 pydantic 模型；
+        #    硬造一个只会和远端漂移。远端 server 的 SDK 会按 inputSchema 校验。
+        if spec.validator is not None:
+            try:
+                validated = spec.validator(**args)
+            except ValidationError as exc:
+                return ToolResult(
+                    ok=False,
+                    error=f"参数校验失败:\n{exc}",
+                    meta={"tool": name, "raw_args": args},
+                    latency_ms=elapsed_ms(),
+                )
+            except TypeError as exc:
+                # args 不是 dict，或字段名完全对不上
+                return ToolResult(
+                    ok=False,
+                    error=f"参数无法绑定: {exc}",
+                    meta={"tool": name, "raw_args": args},
+                    latency_ms=elapsed_ms(),
+                )
+            kwargs = validated.model_dump()
+        else:
+            if not isinstance(args, dict):
+                return ToolResult(
+                    ok=False,
+                    error="参数必须是 JSON 对象",
+                    meta={"tool": name},
+                    latency_ms=elapsed_ms(),
+                )
+            kwargs = dict(args)
 
         # 2) 执行：同步函数丢线程池，避免阻塞事件循环
         try:
@@ -393,6 +490,11 @@ class ToolRegistry:
                 meta={"tool": name},
                 latency_ms=elapsed_ms(),
             )
+
+        # 3) 远程工具已经把 ok/error/延迟收敛成 ToolResult，直接透传。
+        #    不能再包一层 _to_content，否则 content 会变成 ToolResult 的 JSON。
+        if isinstance(ret, ToolResult):
+            return ret
 
         return ToolResult(
             ok=True,

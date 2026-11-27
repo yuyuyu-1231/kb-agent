@@ -32,15 +32,18 @@
 代价：白名单路径（`/health`、`/`）同样占配额。前端每 15 秒轮询一次
 `/health`，一分钟 4 次，相对 60 的额度可以忽略。
 
-## 已知边界
+## 限流状态存在哪
 
-限流状态在**进程内存**里：
+由 `RATE_LIMIT_BACKEND` 决定，实现都在 `app/infra/rate_limit.py`：
 
-- 多 worker 部署时每个 worker 各算各的，实际额度 = 配置值 × worker 数
-- 进程重启后清零
+    process  deque 存进程内存。单 worker 精确；多 worker 各算各的，额度 × N
+    redis    ZSET + Lua，跨进程共享；Redis 挂了自动回退进程内
 
-真要跨进程限流得放 Redis。对"给简历挂个演示站"来说这是过度设计。
-这个边界和 `harness/memory.py` 的并发问题同源：v1 承认它，不假装解决。
+默认 `process` —— 和 `DB_BACKEND` 默认 sqlite 同理，200+ 个测试
+和本地开发不能依赖一个必须起容器的服务。部署时 compose 里显式设成 `redis`。
+
+这个文件只负责 ASGI 协议：先限流、后鉴权、白名单直通。
+有状态的算法不放在这里 —— 换后端不该动中间件的代码。
 
 ## 口令放在哪
 
@@ -51,11 +54,11 @@
 from __future__ import annotations
 
 import hmac
-import time
-from collections import defaultdict, deque
 
 from starlette.responses import JSONResponse
 from starlette.types import ASGIApp, Receive, Scope, Send
+
+from app.infra.rate_limit import ProcessRateLimiter, RateLimiter
 
 TOKEN_HEADER = "x-access-token"
 
@@ -69,40 +72,6 @@ TOKEN_HEADER = "x-access-token"
 # 公网上暴露完整接口清单等于给扫描器送地图。
 _PUBLIC_EXACT = {"/", "/health", "/favicon.ico"}
 _PUBLIC_PREFIXES = ("/static/",)
-
-
-class RateLimiter:
-    """滑动窗口限流：同一个 key 在 window 秒内最多 limit 次。
-
-    用 deque 存时间戳而不是计数 + 定时重置，是因为固定窗口有边界问题：
-    第 59 秒打满 60 次、第 61 秒又能打 60 次，实际是 2 秒内 120 次。
-    """
-
-    def __init__(self, limit: int, window: float = 60.0) -> None:
-        self.limit = limit
-        self.window = window
-        self._hits: dict[str, deque[float]] = defaultdict(deque)
-
-    def allow(self, key: str) -> bool:
-        now = time.monotonic()
-        q = self._hits[key]
-
-        # 丢掉窗口外的旧记录
-        while q and now - q[0] >= self.window:
-            q.popleft()
-
-        if len(q) >= self.limit:
-            return False
-
-        q.append(now)
-
-        # 粗粒度清理：字典太大时扫一遍，删掉已经空掉的 key。
-        # 不做的话，每个来过的 IP 都会永久留一个空 deque。
-        if len(self._hits) > 2048:
-            for k in [k for k, v in self._hits.items() if not v]:
-                del self._hits[k]
-
-        return True
 
 
 class AccessControl:
@@ -120,15 +89,22 @@ class AccessControl:
         token: str = "",
         rate_limit_per_minute: int = 60,
         window: float = 60.0,
+        limiter: RateLimiter | None = None,
     ) -> None:
         self.app = app
         self.token = token
-        self.limiter = RateLimiter(rate_limit_per_minute, window) if token else None
 
-        if token:
-            print(f"[AUTH] 已启用访问口令，限流 {rate_limit_per_minute} 次/分钟/IP")
-        else:
+        # limiter 由 create_app 注入（可能是 Redis 实现）。
+        # 不传时退回进程内实现 —— 直调中间件的脚本和测试
+        # （scripts/verify_rate_limit.py、tests/test_auth.py）不用改构造方式。
+        self.limiter = limiter
+        if self.limiter is None and token:
+            self.limiter = ProcessRateLimiter(rate_limit_per_minute, window)
+
+        if not token:
             print("[WARN] ACCESS_TOKEN 为空：接口无鉴权，仅适合本地开发")
+        elif getattr(self.limiter, "backend", "process") == "process":
+            print(f"[AUTH] 已启用访问口令，限流 {rate_limit_per_minute} 次/分钟/IP")
 
     async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
         # 只拦 HTTP。lifespan / websocket 走原路（我们没有 websocket，
@@ -138,7 +114,7 @@ class AccessControl:
             ip = client[0] if client else "unknown"
 
             # ① 先限流：猜口令也要消耗配额
-            if self.limiter and not self.limiter.allow(ip):
+            if self.limiter and not await self.limiter.allow(ip):
                 await self._reject(
                     scope, receive, send,
                     429,

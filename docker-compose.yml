@@ -1,9 +1,9 @@
-# kb-agent 一键启动：应用 + Qdrant
+# kb-agent 一键启动：应用 + Qdrant + Redis
 #
-# 三个必须理解的点：
+# 四个必须理解的点：
 #
-# 1. **QDRANT_URL 用服务名 `qdrant`，不是 localhost**
-#    容器里的 localhost 指的是容器自己，连不到隔壁的 Qdrant。
+# 1. **QDRANT_URL / REDIS_URL 用服务名，不是 localhost**
+#    容器里的 localhost 指的是容器自己，连不到隔壁的服务。
 #    compose 会为每个服务建一条 DNS 记录，服务名就是主机名。
 #
 # 2. **qdrant 数据放在 named volume 里**
@@ -87,6 +87,42 @@ services:
       retries: 10
       start_period: 30s
 
+  # Redis：限流计数器（跨进程共享）。
+  #
+  # 为什么不持久化（appendonly no + save ""）：
+  # 里面只有滑动窗口的时间戳，重启后从空开始是正确的 ——
+  # 恢复一份 10 分钟前的计数器反而会误伤用户。
+  # 真正要持久化的是会话和工单，那在 SQLite / MySQL 里。
+  #
+  # 为什么要限制内存：2G 的演示服务器上，无限增长会先把 Qdrant 挤掉。
+  # allkeys-lru：内存满了优先淘汰最久未用的 key，而不是写入失败。
+  #
+  # 为什么只绑 127.0.0.1：公网上的无密码 Redis 是被挖矿的第一梯队，
+  # 不发布端口也能让容器内的 app 正常访问（走 compose 内网）。
+  redis:
+    image: redis:7-alpine
+    container_name: kb-redis
+    restart: unless-stopped
+    command:
+      - redis-server
+      - --maxmemory
+      - 128mb
+      - --maxmemory-policy
+      - allkeys-lru
+      - --save
+      - ""
+      - --appendonly
+      - "no"
+    ports:
+      # 只供本机调试（redis-cli / verify 脚本）；公网访问不到
+      - "127.0.0.1:6379:6379"
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+      retries: 10
+      start_period: 5s
+
   app:
     build:
       context: .
@@ -102,6 +138,13 @@ services:
       # 覆盖 .env 里的 localhost —— 容器里连不到宿主机的 localhost
       QDRANT_URL: http://qdrant:6333
       QDRANT_COLLECTION: kb_chunks
+      # 限流：线上默认走 Redis（跨进程精确）。
+      # 这里不用 ${RATE_LIMIT_BACKEND:-...}，是为了避免 .env 里
+      # 给本地开发写的 process 把线上配置顶掉。
+      RATE_LIMIT_BACKEND: redis
+      REDIS_URL: redis://redis:6379/0
+      REDIS_PREFIX: kb
+      REDIS_TIMEOUT: "0.5"
       # 容器启动时如果 collection 是空的，自动把 data/corpus 下的 PDF 入库。
       # 幂等：已经有数据就跳过，不会重复入库。
       AUTO_INGEST: "true"
@@ -121,6 +164,10 @@ services:
     depends_on:
       qdrant:
         condition: service_healthy
+      # 为什么不给 redis 加 condition: service_healthy：
+      # Redis 不可用时应用会降级到进程内限流并照常启动，
+      # 加了 depends_on 反而会把一次依赖抖动放大成启动失败。
+      # 同理也没把它写进 depends_on 的必需项。
 
 volumes:
   qdrant_storage:

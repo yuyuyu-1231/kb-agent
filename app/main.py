@@ -29,7 +29,8 @@ from __future__ import annotations
 
 import asyncio
 import os
-from contextlib import asynccontextmanager
+import sys
+from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
@@ -39,11 +40,13 @@ from fastapi.staticfiles import StaticFiles
 
 from app.api import documents, health, qa
 from app.api.auth import AccessControl
-from app.core.config import get_settings
+from app.core.config import PROJECT_ROOT, get_settings
 from app.infra.db_stores import build_memory, build_ticket_store, init_backend
 from app.infra.embedding import Embedder
 from app.infra.llm import OpenAILLMClient
 from app.infra.qdrant import QdrantStore
+from app.infra.rate_limit import build_rate_limiter
+from app.mcp.bind import bind_sources
 from app.services.retrieval import Retriever
 from app.tools.knowledge import register_knowledge_tools
 from app.tools.misc import register_misc_tools
@@ -113,6 +116,14 @@ async def lifespan(app: FastAPI):
     """启动时建单例，关闭时清理。"""
     settings = get_settings()
 
+    # 限流后端探活。失败不阻止启动：RedisRateLimiter 会自动回退到进程内，
+    # /health 报 degraded。这和 Qdrant / MySQL 的降级策略是同一条原则：
+    # “依赖不可用”不是“进程该死”的理由。
+    limiter = getattr(app.state, "rate_limiter", None)
+    app.state.rate_limiter_ready = (
+        await limiter.startup() if limiter is not None else True
+    )
+
     embedder = Embedder.from_settings(settings)
     vector_store = QdrantStore.from_settings(settings)
 
@@ -153,6 +164,68 @@ async def lifespan(app: FastAPI):
     register_ticket_tools(registry, tickets)
     register_misc_tools(registry)
 
+    # ---- MCP 外部工具源（可选）----
+    #
+    # 为什么在这里接：注册表已经建好、AgentLoop 还没建。
+    # AgentLoop 构造后再注册工具，schemas() 已经发给模型了。
+    #
+    # 为什么用 AsyncExitStack：每个 source 是一个 async context manager，
+    # 对应一个子进程；退出时后进先出地关，顺序不会错。
+    # 单个 server 连不上只跳过，不影响本地工具和服务启动。
+    mcp_stack = AsyncExitStack()
+    mcp_sources = []
+    if settings.mcp_enabled and settings.mcp_servers:
+        # 局部 import：主镜像默认不装 mcp（见 requirements-mcp.txt），
+        # 顶层 import 会让 `docker compose up` 直接 ImportError，
+        # 连带把 Qdrant/Redis 都拖不下水 —— 没有外部工具不该是致命错误。
+        try:
+            from app.infra.mcp_client import stdio_tool_source
+        except ImportError as exc:
+            print(
+                "[WARN] MCP_ENABLED=true 但未安装 mcp 依赖，已跳过："
+                f"{exc}。先 pip install -r requirements-mcp.txt"
+            )
+        else:
+            for cfg in settings.mcp_servers:
+                alias = str(cfg.get("alias") or "").strip()
+                if not alias:
+                    print("[WARN] MCP_SERVERS 有一条缺 alias，已跳过")
+                    continue
+                try:
+                    source = await mcp_stack.enter_async_context(
+                        stdio_tool_source(
+                            alias,
+                            # 缺省用当前解释器：容器/venv 里的 python 才是装了依赖的那个
+                            command=str(cfg.get("command") or sys.executable),
+                            args=[str(a) for a in (cfg.get("args") or [])],
+                            env=cfg.get("env") or None,
+                            cwd=cfg.get("cwd") or PROJECT_ROOT,
+                            call_timeout=settings.mcp_tool_timeout,
+                        )
+                    )
+                    mcp_sources.append(source)
+                except Exception as exc:  # noqa: BLE001 - 外部依赖，失败跳过
+                    print(
+                        f"[WARN] MCP server '{alias}' 连接失败，已跳过："
+                        f"{type(exc).__name__}: {exc}"
+                    )
+
+            allowlists = {
+                str(c.get("alias")): {str(x) for x in (c.get("allowlist") or [])}
+                for c in settings.mcp_servers
+                if c.get("allowlist")
+            }
+            bound = await bind_sources(
+                registry,
+                mcp_sources,
+                allowlists=allowlists,
+                timeout=settings.mcp_tool_timeout,
+            )
+            print(
+                f"[MCP] 挂载 {len(bound)} 个外部工具："
+                f"{', '.join(s.name for s in bound) or '无'}"
+            )
+
     llm = OpenAILLMClient.from_settings(settings)
     loop = AgentLoop(
         llm=llm,
@@ -162,6 +235,9 @@ async def lifespan(app: FastAPI):
         artifact_dir=settings.artifact_dir,
         max_steps=settings.max_steps,
         token_budget=settings.token_budget,
+        # 以前这个配置只存在于 .env，没真正接进 ContextManager（默认值恰好相同，
+        # 所以改 .env 不生效也看不出来）。写内核文档时发现并接上。
+        tool_result_max_chars=settings.tool_result_max_chars,
     )
 
     app.state.settings = settings
@@ -176,23 +252,31 @@ async def lifespan(app: FastAPI):
     app.state.ticket_store = tickets
     app.state.memory = memory
     app.state.loop = loop
+    app.state.mcp_sources = mcp_sources
 
     yield
 
     await llm.aclose()
     await vector_store.close()
+    if limiter is not None:
+        await limiter.aclose()
+    # 关闭 MCP 子进程（后进先出）。失败不影响退出。
+    await mcp_stack.aclose()
 
 
 def create_app(
     *,
     access_token: str | None = None,
     rate_limit_per_minute: int | None = None,
+    rate_limit_backend: str | None = None,
 ) -> FastAPI:
     """建一个应用实例。
 
-    两个参数显式传入时覆盖 .env 同名配置：测试里
+    三个参数显式传入时覆盖 .env 同名配置：测试里
     `create_app(access_token="secret")` 就能验鉴权，不用 monkeypatch 环境变量；
     `create_app(access_token="")` 则把鉴权关掉，让与鉴权无关的测试不被干扰。
+
+    `rate_limit_backend` 同理：测试默认走进程内，不需要起 Redis。
     """
     settings = get_settings()
     token = settings.access_token if access_token is None else access_token
@@ -200,6 +284,11 @@ def create_app(
         settings.rate_limit_per_minute
         if rate_limit_per_minute is None
         else rate_limit_per_minute
+    )
+    backend = (
+        settings.rate_limit_backend
+        if rate_limit_backend is None
+        else rate_limit_backend
     )
 
     app = FastAPI(
@@ -215,11 +304,31 @@ def create_app(
     # 401/429 响应也会带上 CORS 头。反过来（鉴权在外层）的话，
     # 浏览器只会报 “CORS error”，看不到真实的 401，排查会绕远路。
     # 另外 CORS 的预检 OPTIONS 由外层直接应答，不会打到鉴权上。
-    _warn_if_multi_worker(token)
+
+    # 限流器在 create_app 里建（Redis 客户端是懒连接的，这里不产生 IO），
+    # 真正的 ping 在 lifespan 里做 —— 中间件实例化早于 lifespan，
+    # 在同步阶段 await 不了任何东西。
+    limiter = build_rate_limiter(
+        limit=limit,
+        backend=backend,
+        redis_url=settings.redis_url,
+        prefix=settings.redis_prefix,
+        timeout=settings.redis_timeout,
+    )
+    app.state.rate_limiter = limiter
+    # process 后端不存在“未就绪”；redis 要等 lifespan 探活后才算确定。
+    app.state.rate_limiter_ready = limiter.backend != "redis"
+
+    # 用 limiter.backend 而不是配置里的 backend：
+    # 配了 redis 但 REDIS_URL 为空时工厂会回退到 process，
+    # 这时“额度 × N”的警告必须照打。
+    _warn_if_multi_worker(token, limiter.backend)
+
     app.add_middleware(
         AccessControl,
         token=token,
         rate_limit_per_minute=limit,
+        limiter=limiter,
     )
 
     # 开发期放宽：前端可能从 localhost 的任意端口访问（Live Server / file://）。
@@ -248,12 +357,12 @@ def create_app(
     return app
 
 
-def _warn_if_multi_worker(token: str) -> None:
-    """多 worker 时提醒：限流额度会变成 N 倍。
+def _warn_if_multi_worker(token: str, backend: str = "process") -> None:
+    """进程内限流 + 多 worker 时提醒：额度会变成 N 倍。
 
     ## 为什么要这个
 
-    `RateLimiter` 的计数存在**进程内存**里。`uvicorn --workers 4` 就是 4 个
+    `ProcessRateLimiter` 的计数存在**进程内存**里。`uvicorn --workers 4` 就是 4 个
     独立进程，各自算 20 次/分钟 —— 实际额度变成 80。
 
     实测（2026-11-13，`scripts/verify_rate_limit.py`）：
@@ -263,13 +372,17 @@ def _warn_if_multi_worker(token: str) -> None:
 
     ## 为什么不直接改成 Redis
 
-    本项目部署是单容器单 worker，进程内计数就是**精确的**。
-    为一个不存在的场景引入 Redis（多一个容器 + 一个依赖）不划算。
-    但真有人改成多 worker 时，至少日志里会有一行提醒，不至于蒙在鼓里。
+    v2 已经支持了：`RATE_LIMIT_BACKEND=redis` 走 ZSET + Lua 的跨进程滑窗。
+    但**默认仍是 process** —— 本地开发和 200+ 个测试不能依赖容器。
+    所以这条警告保留：只有真的用进程内计数、又开了多 worker 时才打。
+    已经切到 Redis 的部署不该再被这条噪音骚扰。
 
     `WEB_CONCURRENCY` 是 uvicorn/gunicorn 在多 worker 时设置的环境变量。
     """
     if not token:
+        return
+    if backend != "process":
+        # 已经是 Redis 后端：多进程共享计数，额度不会放大，不该再告警。
         return
     try:
         workers = int(os.getenv("WEB_CONCURRENCY", "1") or 1)
@@ -279,7 +392,7 @@ def _warn_if_multi_worker(token: str) -> None:
         print(
             f"[WARN] 检测到 {workers} 个 worker：限流状态在进程内，"
             f"实际额度会变成配置值的 {workers} 倍。"
-            f"要精确控频需换成 Redis（INCR + EXPIRE）。"
+            f"要精确控频请设 RATE_LIMIT_BACKEND=redis。"
         )
 
 
