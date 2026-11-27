@@ -26,3 +26,6 @@ data/*.sqlite3
 data/uploads/
 
 data/mysql_verify_state.json
+
+# 个人在线简历（含联系方式，不公开）
+app/static/online-resume.html

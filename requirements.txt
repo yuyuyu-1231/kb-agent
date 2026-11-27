@@ -28,6 +28,11 @@ pymupdf
 # 这种量级完全可以忽略，而当 IO 成为瓶颈时应该先加索引、加缓存，而不是换驱动。
 pymysql
 
+# 限流后端（RATE_LIMIT_BACKEND=redis 时才真正使用）。
+# 用 redis.asyncio，不引 aioredis（后者已并入 redis-py，再装一份只会冲突）。
+# 只锁大版本：6.x 的 asyncio API 与 5.x 兼容，锁 <7 防止未来大版本改 eval 签名。
+redis>=5,<7
+
 # ---- test ----
 pytest
 pytest-asyncio
