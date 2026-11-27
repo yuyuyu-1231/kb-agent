@@ -1,0 +1,20 @@
+# MCP 的**可选**依赖，默认不进主镜像。
+#
+# 为什么不写进 requirements.txt：
+#   - mcp 会带进来 jsonschema / sse-starlette / pywin32 等约 10MB，
+#     而主镜像默认 MCP_ENABLED=false，用不到它；
+#   - app/main.py 对 app.infra.mcp_client 是**局部 import**，
+#     没装 mcp 也能正常启动（只是开 MCP 时会打一行 WARN 并跳过）。
+#
+# 什么时候需要装：
+#   1. 本地调试 / 演示（`python -m app.mcp.server`、`scripts/mcp_smoke.py`、
+#      `scripts/e2e_mcp_hr.py`）；
+#   2. 真要在容器里开 MCP（MCP_ENABLED=true）—— 那时把这一行并进
+#      requirements.txt 并重建镜像，否则启动会警告“缺少 mcp 依赖”。
+#
+# 安装：
+#   pip install -r requirements-mcp.txt
+#
+# 版本约束：mcp 1.x 的 low-level Server API 在 1.16~1.30 之间稳定；
+# 锁 <2 防止大版本改 list_tools / call_tool 的签名。
+mcp>=1.16,<2
