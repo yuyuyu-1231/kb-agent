@@ -1,13 +1,37 @@
-# 项目交接文档 v2：企业知识库 + 工单 Agent（全新项目）
+# 项目交接文档 v3：企业知识库 + 工单 Agent（全新项目）
 
 > 用途：新会话启动时先读本文件，即可获得完整项目背景与约束。
-> 更新日期：2026-10-30
+> 更新日期：2026-11-20（v3：补 Redis 限流、MCP Server/Client、三份专题文档）
 
 ---
 
 ## 0. 一句话背景
 
 大二学生，目标北京大厂 Agent/LLM 应用实习（2027 寒假投递，简历 12 月底定稿），做一个**全新、不依赖 Hello-Agents 框架**的生产级项目：企业知识库 + 工单 Agent。要求能上线、能跑通、能演示，不是 demo。
+
+---
+
+## 0.1 当前状态（2026-11-20）
+
+> 新会话只看这一节也能知道「现在到哪一步」。详细设计见 docs/ 下的专题文档。
+
+| 能力 | 状态 | 证据 |
+|---|---|---|
+| 核心闭环（上传→检索→引用→工单） | 已上线 | 公网 demo，54 chunk |
+| MySQL / SQLite 双后端 | 已完成 | 20 线程并发建单验证 |
+| **Redis 跨进程限流** | 2026-11-19 完成 | 2 worker 100 请求：修复前 200×40，修复后 200×20 |
+| **MCP Server（stdio）** | 2026-11-19 完成 | 6 个工具可被 Cursor 调用，scripts/mcp_smoke.py PASS |
+| **MCP Client（外部工具）** | 2026-11-19 完成 | mock HR 链路，真模型 2 步查出「剩余 7 天」并落 trace |
+| 面试专题文档 | 已完成 | docs/REDIS.md、docs/MCP.md、docs/AGENT_KERNEL.md |
+| 自动化测试 | 239 用例 | pytest：234 passed / 5 skipped（Redis 集成用例默认跳过） |
+
+**关键文件**：
+
+- 限流：`app/infra/rate_limit.py`、`app/infra/redis_client.py`、`scripts/verify_rate_limit.py`
+- MCP：`harness/mcp.py`、`app/infra/mcp_client.py`、`app/mcp/bind.py`、`app/mcp/server.py`、`scripts/mock_hr_mcp.py`、`scripts/e2e_mcp_hr.py`
+- 文档：`docs/REDIS.md`、`docs/MCP.md`、`docs/AGENT_KERNEL.md`
+
+**已知缺口**：多 Agent 编排、LangChain 系框架关键词、QPS/吞吐压测曲线、Redis EVALSHA 与指标上报。
 
 ---
 
@@ -39,9 +63,11 @@
 | LLM | **openai SDK**（base_url → https://api.deepseek.com） |
 | Embedding | **fastembed**（`BAAI/bge-small-zh-v1.5`，onnxruntime，无需 torch） |
 | 向量库 | **Qdrant**（Docker：`docker run -p 6333:6333 qdrant/qdrant`） |
+| 缓存/限流 | **Redis 7**（ZSET + Lua 滑动窗口，跨进程限流） |
+| 工具协议 | **MCP**（Server：stdio 导出；Client：外部工具挂进 ReAct） |
 | 文档解析 | **MarkItDown** |
 | 分块/检索/Agent/评估 | **自己写**（核心贡献点） |
-| 前端 | **Gradio** |
+| 前端 | **Gradio / 单文件 HTML** |
 
 ---
 
@@ -51,23 +77,30 @@
 E:\PythonProject3\kb-agent\
 ├── .venv/                    # 独立 venv（隔离依赖）
 ├── app/
-│   ├── main.py               # FastAPI 入口（lifespan 管理 Qdrant 连接）
-│   ├── core/                 # config / logging / exceptions
-│   ├── api/                  # documents / qa / tickets / evaluation 路由
-│   ├── services/             # 纯业务逻辑（可单测）
-│   │   ├── ingest.py         # 解析 → 分块 → 嵌入 → 入库
-│   │   ├── retrieval.py      # 向量检索 + 过滤
-│   │   ├── generation.py     # RAG 生成（带引用）
-│   │   ├── ticket.py         # 工单生成（分类/优先级/摘要）
-│   │   └── evaluation.py     # 召回率/准确率/延迟/成本
-│   ├── models/               # Pydantic schema（请求/响应）
-│   └── infra/                # LLM / Embedding / Qdrant 客户端封装
-├── tests/                    # pytest
-├── scripts/                  # 评估脚本、数据导入
-├── docker-compose.yml        # qdrant（+app）
-├── requirements.txt
-├── .env.example
-└── README.md
+│   ├── main.py               # FastAPI 装配（lifespan 建单例、MCP 连接/回收）
+│   ├── core/                 # config / logging
+│   ├── api/                  # auth / documents / qa / health
+│   ├── services/             # 业务：ingest / retrieval / ticket / evaluation
+│   ├── models/               # Pydantic schema
+│   ├── tools/                # 工具层：knowledge / ticket / misc
+│   ├── infra/                # LLM / Embedding / Qdrant / DB / Redis / MCP Client
+│   ├── mcp/                  # MCP Server（导出工具）+ bind（装配）
+│   └── static/               # 单文件前端 + 在线简历
+├── harness/                  # Agent 内核（零业务依赖）
+│   ├── loop.py               # ReAct 主循环
+│   ├── context.py            # 四级上下文裁剪
+│   ├── guard.py              # 三重熔断
+│   ├── tools.py              # 工具注册 / Schema 反射 / register_remote
+│   ├── mcp.py                # MCPToolSource 协议 + 命名规范化（零 SDK）
+│   ├── memory.py             # 会话记忆（SQLite，10 轮）
+│   └── trace.py              # JSONL trace + 回放
+├── tests/                    # pytest（239 用例）
+├── scripts/                  # 评估、验证、MCP mock/smoke、e2e
+├── docs/                     # DESIGN / REDIS / MCP / AGENT_KERNEL / DEPLOY / EVAL_SET
+├── data/                     # corpus / SQLite / trace / artifacts（运行时生成）
+├── docker-compose.yml        # qdrant + redis + app
+├── requirements.txt          # 主依赖
+└── requirements-mcp.txt      # MCP 可选依赖（默认不进主镜像）
 ```
 
 ---
@@ -85,10 +118,12 @@ fastembed
 markitdown
 httpx
 pytest
-gradio
+redis>=5,<7          # 限流（RATE_LIMIT_BACKEND=redis 时使用）
+# MCP 是可选依赖：pip install -r requirements-mcp.txt（mcp>=1.16,<2）
 ```
 
-> 安装前先 dry-run 检查：**不升级 numpy、不动 mcp、不装 fastmcp**（保护主环境）。
+> 安装前先 dry-run 检查：**不升级 numpy、不装独立 fastmcp 包**。
+> mcp 只装进本项目 venv（requirements-mcp.txt），不动主环境。
 
 ---
 
@@ -99,6 +134,7 @@ gradio
 | 项目路径 | `E:\PythonProject3\kb-agent\`（独立 venv） |
 | .env | 复用主项目：`LLM_API_KEY` / `LLM_MODEL_ID=deepseek-flash` / `LLM_BASE_URL=https://api.deepseek.com` / `SERPAPI_API_KEY` |
 | **主环境（不要动）** | numpy 2.5.3、mcp 1.16.0、不装 fastmcp、hello-agents 0.2.9 |
+| 本项目 venv | 已装 mcp 1.30.0（`requirements-mcp.txt`）；主环境不受影响 |
 | Qdrant | Docker 起本地服务（6333 端口） |
 | 删除策略 | **任何删除操作前必须征得用户同意** |
 | 缓存 | pip/HF 已迁 E:\DevCaches；下载模型会落到 E 盘 |

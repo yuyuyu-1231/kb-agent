@@ -16,6 +16,8 @@
 - **多轮会话**：`session_id` 维度的上下文，刷新页面可恢复上一轮对话
 - **该转单就转单**：检索无依据时如实说明并创建工单，同时把"查过什么、为什么失败"写进 evidence
 - **轨迹可回放**：每次运行落一份 trace（工具调用 / 裁剪 / 熔断 / 引用编号都有记录）
+- **限流可跨进程**：默认进程内；compose 切 Redis（ZSET + Lua 滑动窗口），2 worker 下仍是 20 次/分钟（进程内会翻倍到 40）
+- **外部工具可插拔**：6 个工具经 MCP stdio 对外（Cursor 可直接调用）；Client 把 HR 系统挂进同一套工具表，点号工具名自动规范化（`hr.get_leave_balance` → `mcp__hr__get_leave_balance`），真模型两轮查到「剩余 7 天」
 
 ---
 
@@ -24,7 +26,8 @@
 ```
 app/api        HTTP 层：协议转换（SSE、表单、鉴权中间件）
 app/services   业务层：检索、入库、工单、存储
-app/infra      适配层：LLM（OpenAI 兼容）、Qdrant、fastembed、DB 后端
+app/infra      适配层：LLM（OpenAI 兼容）、Qdrant、fastembed、DB 后端、MCP Client
+app/mcp        MCP 协议适配：Server（对外暴露工具）+ Client 装配（命名/白名单）
 harness/       内核层：ReAct 循环 / 工具注册 / 上下文裁剪 / 熔断 / 记忆 / 轨迹
 ```
 
@@ -61,6 +64,7 @@ python -m uvicorn app.main:app --port 8000
 | 断连收口放 `finally` + `asyncio.shield` | Starlette 断连抛的是 `CancelledError` 而非 `GeneratorExit`；且 cancel 后 `finally` 里的 `await` 会立即失败 |
 | 引用编号用 `(doc_id, chunk_index)` 做**全局映射** | 多轮检索时编号必须稳定，否则模型写的 `[2]` 和最终卡片对不上 |
 | 访问控制用**纯 ASGI 中间件** | `BaseHTTPMiddleware` 会缓冲响应体，SSE 退化成"攒完再发" |
+| 限流用 **ZSET + Lua 滑动窗口** | `INCR+EXPIRE` 不原子且固定窗口边界双倍；时间取 Redis `TIME`，避免多 worker 时钟漂移 |
 | 工单号用**序列表 + 行锁**发号 | 查 `max(id)+1` 在 MySQL 快照读下并发必撞（实测 20 线程 17 次冲突） |
 
 ---
@@ -114,7 +118,7 @@ python -m uvicorn app.main:app --port 8000
 app/            Web 服务（API / 业务 / 适配）
 harness/        Agent 内核（零业务依赖）
 scripts/        开发与验证工具（评估、语料生成、并发/限流验证、分块追踪）
-tests/          pytest（211 个用例）
+tests/          pytest（239 个用例）
 data/           语料、SQLite、trace、评估报告（运行时生成）
 docs/           设计文档与开发记录
 ```
@@ -125,7 +129,9 @@ docs/           设计文档与开发记录
 |---|---|
 | `trace_chunking.py` | 逐轮打印分块缓冲区，发现 overlap 参数空转 |
 | `verify_mysql_concurrency.py` | 20 线程并发建单，测出主键冲突率 |
-| `verify_rate_limit.py` | 起 2 个 uvicorn worker，证明限流额度翻倍 |
+| `verify_rate_limit.py` | 起 2 个 uvicorn worker，对比 `--backend process/redis` 的额度是否放大 |
+| `mcp_smoke.py` | 起真子进程走 JSON-RPC，验 MCP Server 的 `tools/list` 与 `search_knowledge` |
+| `e2e_mcp_hr.py` | 问“我的年假还有几天”→ 真实 MCP 子进程 → trace 落盘（`--llm real` 换真模型） |
 | `rescore.py` | 不重跑 Agent，只改指标算法离线重算 |
 
 ---
@@ -134,10 +140,10 @@ docs/           设计文档与开发记录
 
 | 限制 | 说明 |
 |---|---|
-| 单实例、单 worker | 限流状态在进程内存，多 worker 时额度会翻倍（已加启动警告） |
+| 限流默认进程内 | `RATE_LIMIT_BACKEND=process` 时多 worker 额度 × N；compose 默认用 `redis` 后端消除该问题（实测放大 **1.00 倍**） |
 | 语料是合成的 | 4 份仿真实制度文档，共 25 页 / 54 chunk；真实扫描件、多版本混排未覆盖 |
 | 无 Rerank / 混合检索 | 纯向量召回；文档量上万时需补 |
-| 无 MCP / 多 Agent | 工具是本地函数注册，未接 MCP 协议 |
+| 无多 Agent 编排 | MCP Server + Client 已落地（stdio）；仍是单 Agent 循环，多 Agent 协作未做 |
 | 演示口令是共享的 | 非产品级鉴权，真实场景需要用户体系与按用户配额 |
 
 ---
@@ -147,6 +153,9 @@ docs/           设计文档与开发记录
 | 文件 | 内容 |
 |---|---|
 | `docs/DESIGN.md` | 内核四块的设计取舍与踩坑记录 |
+| `docs/AGENT_KERNEL.md` | ReAct 循环 / 四级裁剪 / 熔断 / 断连收口：原理、数字、追问链 |
+| `docs/REDIS.md` | 限流迁 Redis：Lua/TIME/滑窗的原理、追问链、业界对比 |
+| `docs/MCP.md` | MCP Server + Client：stdio/命名规范/生命周期、追问链、业界对比 |
 | `docs/DEPLOY.md` | 公网部署手册（含真机踩过的坑） |
 | `docs/PROGRESS.md` | 完整开发记录：逐轮验收数据、验证缺口、决策依据 |
 | `docs/BASELINE.md` | 评估基线 |

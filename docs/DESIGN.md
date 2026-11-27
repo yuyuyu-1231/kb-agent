@@ -325,6 +325,33 @@ finally:
 | ② | 不同 IP 是否独立 | **是**：A 打满后 B 的第 1 次仍 200，B 第 21 次才 429 |
 | ③ | `--workers 2` | 打 100 次：**1 worker 过 20，2 workers 过 40**（**精确 2 倍**） |
 
+### v2：限流搬到 Redis（2026-11-19，额度 20/分钟）
+
+复现（需要先 `docker compose up -d redis`）：
+
+```bash
+python scripts/verify_rate_limit.py --backend process   # 基线：额度放大
+python scripts/verify_rate_limit.py --backend redis     # 修复：不放大
+```
+
+| 后端 | 1 worker | 2 workers | 结论 |
+|---|---|---|---|
+| `process` | 200×20 / 429×80 | 200×**40** / 429×60 | 放大 **2.0 倍**（缺陷） |
+| `redis` | 200×20 / 429×80 | 200×**20** / 429×80 | 放大 **1.00 倍**（修复） |
+
+三个实现要点（都在 `app/infra/rate_limit.py`）：
+
+1. **必须用 Lua 包成一个原子操作**。`ZREMRANGEBYSCORE → ZCARD → ZADD → PEXPIRE`
+   分四条命令发的话，A、B 两个 worker 会同时读到 `ZCARD=19`（没满），然后都放行。
+2. **时间用 `redis.call('TIME')`，不是客户端时钟**。多台机器漂 2 秒，
+   就足以让一台机器多放行一批请求，或者刚重置的窗口被“未来时间戳”打满。
+3. **ZSET 成员带 uuid**。同一毫秒、同一个 IP 的两次请求如果成员相同，
+   后一次会覆盖前一次，计数少 1 —— 并发够高就能绕过。
+
+降级：Redis 超时/断开 → **回退进程内限流**，不是放行。限流保护的是按量计费的
+LLM 接口，fail-open 等于把账单交出去。代价是降级瞬间本地计数从 0 开始，
+最坏多放行 `limit` 次；`/health` 的 `detail` 会标 degraded。
+
 ### 429 响应的真实形状
 
 ```

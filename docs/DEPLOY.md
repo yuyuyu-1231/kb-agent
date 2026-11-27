@@ -113,13 +113,21 @@ docker compose logs -f app
 期望看到这几行：
 
 ```
-[AUTH] 已启用访问口令，限流 60 次/分钟/IP
+[AUTH] 限流后端=redis（redis://redis:6379/0），20 次/60 秒/键
 [AUTO_INGEST] IT设备与账号管理规范.pdf: 13 chunks
 [AUTO_INGEST] 员工手册.pdf: 14 chunks
 [AUTO_INGEST] 考勤与休假管理办法.pdf: 13 chunks
 [AUTO_INGEST] 费用报销管理办法.pdf: 14 chunks
 Application startup complete.
 Uvicorn running on http://0.0.0.0:8000
+```
+
+如果看到的是 `[WARN] Redis 不可用（...），限流降级为进程内`，说明 redis 容器没起来：
+服务仍可用，但多 worker 下限流额度会变成 N 倍，`/health` 的 `detail` 也会标 degraded。
+
+```bash
+docker compose ps              # 应有 qdrant / redis / app 三个服务
+docker exec kb-redis redis-cli ping   # 期望 PONG
 ```
 
 **注意**：`[AUTO_INGEST]` 只在 collection 为空时出现。已经有数据时会**幂等跳过**，日志里什么都没有——这是正常行为，不是故障。
@@ -201,3 +209,6 @@ git pull && docker compose up -d --build   # 更新
 
 **钱**：DeepSeek 按 token 计费，`/health` 和 `/documents` 不花钱，只有 `/qa/ask*` 花。
 限流 60 次/分钟是防刷的兜底，不是成本控制 —— 真要控成本得在 LLM 侧设配额。
+
+Redis 不持久化（`--save "" --appendonly no`）：里面只有滑动窗口的时间戳，
+重启后从空开始是正确的。要备份的是 `data/` 和 Qdrant 的 named volume。
