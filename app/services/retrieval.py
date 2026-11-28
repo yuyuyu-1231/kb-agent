@@ -21,10 +21,13 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from app.infra.embedding import Embedder
 from app.infra.qdrant import QdrantStore
+
+if TYPE_CHECKING:
+    from app.services.rerank import Reranker
 
 
 class Retriever:
@@ -35,13 +38,39 @@ class Retriever:
         *,
         embedder: Embedder,
         store: QdrantStore,
+        reranker: "Reranker | None" = None,
+        rerank_enabled: bool = False,
+        rerank_candidates: int = 20,
+        rerank_gap_threshold: float | None = None,
     ) -> None:
         self.embedder = embedder
         self.store = store
+        # 重排相关四个参数全部可缺省：不传就是“纯向量检索”，行为与改造前一致。
+        # 这样对照实验只需要改 .env 并重启，不需要改代码。
+        self.reranker = reranker
+        self.rerank_enabled = rerank_enabled
+        self.rerank_candidates = rerank_candidates
+        self.rerank_gap_threshold = rerank_gap_threshold
 
     @classmethod
-    def from_infra(cls, embedder: Embedder, store: QdrantStore) -> "Retriever":
-        return cls(embedder=embedder, store=store)
+    def from_infra(
+        cls,
+        embedder: Embedder,
+        store: QdrantStore,
+        reranker: "Reranker | None" = None,
+        *,
+        rerank_enabled: bool = False,
+        rerank_candidates: int = 20,
+        rerank_gap_threshold: float | None = None,
+    ) -> "Retriever":
+        return cls(
+            embedder=embedder,
+            store=store,
+            reranker=reranker,
+            rerank_enabled=rerank_enabled,
+            rerank_candidates=rerank_candidates,
+            rerank_gap_threshold=rerank_gap_threshold,
+        )
 
     # ---------------------------------------------------------------- 检索
 
@@ -52,24 +81,51 @@ class Retriever:
         top_k: int = 5,
         doc_name: str | None = None,
         score_threshold: float | None = None,
+        rerank: bool | None = None,
+        recall_k: int | None = None,
     ) -> list[dict[str, Any]]:
         """语义检索。返回按 score 降序的 chunk 列表。
 
         降序是给 context.py 的 _shrink_retrieval 用的隐式契约——
         它按「丢低分」的方式裁剪，如果顺序反了会保留最差的内容。
+
+        开了重排时，返回的是按 rerank_score 降序的列表；
+        为了不破坏上面的契约，重排后的 score 字段也会同步成 rerank_score。
+
+        rerank / recall_k 为 None 时用实例默认值，方便评估脚本单次覆盖。
         """
         if not query or not query.strip():
             return []
 
+        use_rerank = self.rerank_enabled if rerank is None else rerank
+        # 召回数：开了重排就多拿一些候选，否则就是 top_k
+        recall = recall_k or (self.rerank_candidates if use_rerank else top_k)
+
         vector = await self.embedder.embed_query(query)
         hits = await self.store.search(
             vector,
-            top_k=top_k,
+            top_k=recall,
             doc_name=doc_name,
             score_threshold=score_threshold,
         )
         # 防御性排序：即使 store 返回顺序有问题，这里也保证降序
         hits.sort(key=lambda h: h.get("score") or 0.0, reverse=True)
+
+        if use_rerank and self.reranker and len(hits) > 1:
+            hits = await self.reranker.rerank(
+                query,
+                hits,
+                top_k=top_k,
+                score_gap_threshold=self.rerank_gap_threshold,
+            )
+            # 重排后把 score 同步成 rerank_score：
+            # context.py 的裁剪和前端展示都只认 score，不改这一处会看到“顺序变了但分数没变”。
+            for h in hits:
+                if "rerank_score" in h:
+                    h["score"] = h["rerank_score"]
+        else:
+            hits = hits[:top_k]
+
         return hits
 
     # ---------------------------------------------------------------- 整页

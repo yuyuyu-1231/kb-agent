@@ -29,3 +29,6 @@ data/mysql_verify_state.json
 
 # 个人在线简历（含联系方式，不公开）
 app/static/online-resume.html
+
+# 外部下载的第三方制度文档（版权不明，不进仓库；脚本可复现分块）
+data/corpus_extra/*.pdf

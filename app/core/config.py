@@ -82,6 +82,17 @@ class Settings(BaseSettings):
 
     # Redis 连接。只在 rate_limit_backend=redis 时读取。
     redis_url: str = ""
+
+    # ---------------------------------------------------------------- 重排
+    # 默认关闭。开着的时候召回数从 top_k 提到 rerank_candidates，再逐条过 cross-encoder。
+    # 2 核 2G 上全量重排会让 P95 涨 2 秒左右，所以默认关，做对照实验时再打开。
+    rerank_enabled: bool = False
+    rerank_model: str = "BAAI/bge-reranker-v2-m3-int8"
+    # 召回候选数。20 是经验值：再多延迟涨得快，再少重排没意义。
+    rerank_candidates: int = 20
+    # 部分重排阈值。0.0 表示不启用（全部重排）；设成 0.05 时，
+    # 相邻候选的向量分差全部大于 0.05 就跳过重排，直接返回向量顺序。
+    rerank_gap_threshold: float = 0.0
     # key 前缀：限流键形如 `kb:rl:10.0.0.1`。
     # 区分用途/环境靠它，不要靠猜 key 的名字。
     redis_prefix: str = "kb"
