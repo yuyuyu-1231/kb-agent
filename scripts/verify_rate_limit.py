@@ -316,8 +316,10 @@ def check_workers(args: argparse.Namespace, base_prefix: str) -> bool:
         ok2 = r2["200"] == LIMIT
         expect = f"{LIMIT}（与单 worker 一致）"
     else:
-        # 进程内各自计数：2 个 worker 各 20 次，合计约 40
-        ok2 = 35 <= r2["200"] <= 45
+        # 进程内各自计数：2 个 worker 各 20 次，合计约 40。
+        # 上界必须是 40（2 × LIMIT）：物理上限，超过说明 limit 没生效或 worker 数不对。
+        # 下界放宽是因为负载倾斜会让总放行量低于 40。
+        ok2 = 35 <= r2["200"] <= LIMIT * 2
         expect = f"约 {LIMIT * 2}"
 
     print()

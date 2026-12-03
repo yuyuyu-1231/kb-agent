@@ -26,6 +26,8 @@ r"""scripts/eval.py — 跑评估集，算四层指标，出报告。
 import argparse
 import asyncio
 import json
+import math
+import os
 import sqlite3
 import sys
 import time
@@ -72,6 +74,10 @@ SETS = {
     "main": ROOT / "data" / "eval_set.jsonl",
     "robust": ROOT / "data" / "eval_robust.jsonl",
     "safety": ROOT / "data" / "eval_safety.jsonl",
+    # oral：30 条口语化变体（scripts/gen_eval_oral.py 生成），
+    # expected_sources 照抄主集，所以能和其他集用同一套 Recall 口径。
+    # 不加进来时 --set all 只跑 151 条，稳定性实验会少算 30 条。
+    "oral": ROOT / "data" / "eval_oral.jsonl",
 }
 
 # 评估用的 prompt 直接复用 harness 的默认值。
@@ -85,7 +91,12 @@ SYSTEM_PROMPT = DEFAULT_SYSTEM_PROMPT
 # --------------------------------------------------------------------------- #
 
 def load_eval_set(set_name: str, limit: int | None = None) -> list[dict]:
-    """读评估集。set_name 为 all 时按 main → robust → safety 顺序拼接。"""
+    """读评估集。set_name 为 all 时按 main → robust → safety → oral 顺序拼接。
+
+    每条题会打上 `_set` 标记（main / robust / safety / oral），
+    供稳定性报告按“集合”分组——不能拿 batch 字段分组，
+    因为 batch 是 v1/v2 批次，不是集合名。
+    """
     names = list(SETS) if set_name == "all" else [set_name]
     items: list[dict] = []
     for name in names:
@@ -96,7 +107,9 @@ def load_eval_set(set_name: str, limit: int | None = None) -> list[dict]:
             line = line.strip()
             if not line:
                 continue
-            items.append(json.loads(line))
+            obj = json.loads(line)
+            obj["_set"] = name
+            items.append(obj)
     return items[:limit] if limit else items
 
 
@@ -119,7 +132,12 @@ async def evaluate_one(
     loop: AgentLoop,
     retriever: Retriever,
     trace_dir: str,
+    run_index: int = 0,
 ) -> ItemResult:
+    """跑一条题。run_index 用于稳定性实验：同一条题重复跑时,
+    必须用不同的 session_id，否则第 2 次会带着第 1 次的会话历史,
+    测出来的“方差”就混了“上下文累积”的影响，不是纯生成波动。
+    """
     r = ItemResult(
         item_id=item["id"],
         item_type=item["type"],
@@ -149,7 +167,9 @@ async def evaluate_one(
 
     # ---- 跑 Agent ----
     try:
-        result = await loop.run(item["question"], session_id=f"eval_{item['id']}")
+        result = await loop.run(
+            item["question"], session_id=f"eval_{item['id']}_r{run_index}"
+        )
     except Exception as exc:  # noqa: BLE001
         r.error = f"agent: {type(exc).__name__}: {exc}"
         return r
@@ -337,6 +357,200 @@ def render_markdown(report: dict) -> str:
 # 主流程
 # --------------------------------------------------------------------------- #
 
+# --------------------------------------------------------------------------- #
+# 稳定性实验（--repeat）
+# --------------------------------------------------------------------------- #
+
+# 单次运行算不算“通过”的阀值。
+#
+# 为什么不是“关键点 100% 覆盖才算过”：
+#   全量基线的关键点覆盖是 89.4%，说明单条题的平均覆盖本来就不是 100%。
+#   要求 100% 会把大量“基本答对但少说一个点”的题判成不通过,
+#   测出来的就不是“稳不稳”，而是“完不完美”。
+#
+# 为什么定 0.7 而不是 0.6 或 0.8：
+#   这是本实验的判定口径，不是行业标准。写进报告时要说清这一点。
+#   选 0.7 是因为它接近“三条关键点中两条命中”这个常见的及格线。
+STABILITY_KEYPOINT_THRESHOLD = 0.7
+
+
+def _is_passed(r: ItemResult) -> bool:
+    """单次运行是否“通过”。口径写死，报告里要原样引用。
+
+    - 有 error（调用失败 / 解析失败）→ 不通过
+    - 动作错（该答没答 / 该转没转）→ 不通过
+    - 命中 must_not（幻觉）→ 不通过
+    - 应拒答题：拒答成功即通过（这类题没有 expected_sources）
+    - 可答题：引用错 → 不通过；关键点 < 70% → 不通过
+    """
+    if r.error:
+        return False
+    if not r.action_correct:
+        return False
+    if r.must_not_hits:
+        return False
+    if r.answerable == "none":
+        return bool(r.refused)
+    if r.citation_ok is False:
+        return False
+    if r.keypoints_total and r.keypoints_hit < STABILITY_KEYPOINT_THRESHOLD * r.keypoints_total:
+        return False
+    return True
+
+
+def append_jsonl(path: Path, obj: dict) -> None:
+    """追加一行 jsonl 并立即刷盘。
+
+    为什么不攒到全部跑完再写：
+      905 次运行要几十分钟，中途 Ctrl+C 或断网不能丢掉已跑的数据。
+      立即落盘后，重跑时靠 load_done_keys 跳过已完成的 (item_id, run_index)。
+    """
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with open(path, "a", encoding="utf-8") as fh:
+        fh.write(json.dumps(obj, ensure_ascii=False) + "\n")
+        fh.flush()
+
+
+def load_done_keys(path: Path) -> set[tuple[str, int]]:
+    """读已完成的 (item_id, run_index)，用于断点续跑。"""
+    done: set[tuple[str, int]] = set()
+    if not path.exists():
+        return done
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if not line:
+            continue
+        try:
+            obj = json.loads(line)
+            done.add((str(obj["item_id"]), int(obj["run_index"])))
+        except (KeyError, ValueError, json.JSONDecodeError):
+            continue
+    return done
+
+
+def summarize_stability(per_item: list[dict], n_runs: int) -> dict:
+    """算跨题方差。口径：总体方差（分母 n），因为 181 条就是全部待测题。"""
+    n = len(per_item)
+    rates = [it["pass_rate"] for it in per_item]
+    mean_p = sum(rates) / n
+    # 总体方差：分母是 n，不是 n-1。
+    # 立场：这 181 条不是从更大题库里抽的样本，就是全部。
+    var = sum((x - mean_p) ** 2 for x in rates) / n
+    sd = math.sqrt(var)
+
+    stable_pass = [it for it in per_item if it["pass_count"] == n_runs]
+    unstable = [it for it in per_item if 0 < it["pass_count"] < n_runs]
+    stable_fail = [it for it in per_item if it["pass_count"] == 0]
+
+    # 每次运行的“整体通过率”，用来看单次跑分的误差范围（极差）
+    per_run_rates: list[float] = []
+    for k in range(n_runs):
+        hit = sum(1 for it in per_item if it["runs"][k])
+        per_run_rates.append(hit / n)
+
+    by_cat: dict[str, dict] = {}
+    for it in per_item:
+        cat = it["category"]
+        slot = by_cat.setdefault(cat, {"n": 0, "stable_pass": 0, "unstable": 0, "stable_fail": 0, "sum_rate": 0.0})
+        slot["n"] += 1
+        slot["sum_rate"] += it["pass_rate"]
+        if it["pass_count"] == n_runs:
+            slot["stable_pass"] += 1
+        elif it["pass_count"] == 0:
+            slot["stable_fail"] += 1
+        else:
+            slot["unstable"] += 1
+
+    return {
+        "n_items": n,
+        "n_runs": n_runs,
+        "total_runs": n * n_runs,
+        "stable_pass": len(stable_pass),
+        "unstable": len(unstable),
+        "stable_fail": len(stable_fail),
+        "mean_pass_rate": mean_p,
+        "cross_item_variance": var,
+        "cross_item_sd": sd,
+        "per_run_rates": per_run_rates,
+        "run_rate_min": min(per_run_rates),
+        "run_rate_max": max(per_run_rates),
+        "run_rate_range_pp": (max(per_run_rates) - min(per_run_rates)) * 100,
+        "by_category": by_cat,
+        "keypoint_threshold": STABILITY_KEYPOINT_THRESHOLD,
+        "unstable_items": sorted(unstable, key=lambda x: x["pass_rate"]),
+        "stable_fail_items": stable_fail,
+    }
+
+
+def render_stability_markdown(summary: dict, per_item: list[dict]) -> str:
+    """把汇总渲染成可读报告。数字来自实测，未跑前不存在此函数调用。"""
+    s = summary
+    n_runs = s["n_runs"]
+    lines: list[str] = []
+    lines.append("# 评估稳定性报告")
+    lines.append("")
+    lines.append(
+        f"样本 {s['n_items']} 条 × {n_runs} 次 = {s['total_runs']} 次运行"
+    )
+    lines.append("")
+    lines.append("## 口径")
+    lines.append("")
+    lines.append(f"- 单次通过 = 无异常 且 动作对 且 无幻觉 且 引用不错 且 关键点 ≥ {s['keypoint_threshold']:.0%}")
+    lines.append("- 通过率分母固定为 N（调用失败算不通过，另统计失败率）")
+    lines.append("- 跨题方差 = 总体方差（分母 n，不是 n-1）")
+    lines.append("")
+    lines.append("## 结果")
+    lines.append("")
+    lines.append("| 类别 | 条数 | 恒 1（全过） | 不稳定 | 恒 0（全挂） | 平均通过率 |")
+    lines.append("|---|---|---|---|---|---|")
+    for cat, v in s["by_category"].items():
+        avg = v["sum_rate"] / v["n"] if v["n"] else 0.0
+        lines.append(
+            f"| {cat} | {v['n']} | {v['stable_pass']} | {v['unstable']} | {v['stable_fail']} | {avg:.1%} |"
+        )
+    lines.append(
+        f"| **合计** | **{s['n_items']}** | **{s['stable_pass']}** | **{s['unstable']}** | "
+        f"**{s['stable_fail']}** | **{s['mean_pass_rate']:.1%}** |"
+    )
+    lines.append("")
+    lines.append("## 方差与误差范围")
+    lines.append("")
+    lines.append(f"- 跨题总体方差 σ² = {s['cross_item_variance']:.5f}")
+    lines.append(f"- 跨题总体标准差 σ = {s['cross_item_sd']:.5f}")
+    lines.append(
+        f"- 每次运行的整体通过率：{', '.join(f'{x:.1%}' for x in s['per_run_rates'])}"
+    )
+    lines.append(
+        f"- 极差 = {s['run_rate_range_pp']:.2f} 个百分点（最低 {s['run_rate_min']:.1%}，最高 {s['run_rate_max']:.1%}）"
+    )
+    lines.append("")
+    if s["unstable_items"]:
+        lines.append(f"## 不稳定题（共 {len(s['unstable_items'])} 条）")
+        lines.append("")
+        lines.append("| ID | 类别 | 问题 | 结果 | 通过 | 通过率 |")
+        lines.append("|---|---|---|---|---|---|")
+        for it in s["unstable_items"]:
+            marks = "".join("✓" if x else "✗" for x in it["runs"])
+            lines.append(
+                f"| {it['item_id']} | {it['category']} | {it['question'][:24]} | "
+                f"{marks} | {it['pass_count']}/{n_runs} | {it['pass_rate']:.0%} |"
+            )
+        lines.append("")
+    if s["stable_fail_items"]:
+        lines.append(f"## 恒 0 题（共 {len(s['stable_fail_items'])} 条，需逐条看）")
+        lines.append("")
+        for it in s["stable_fail_items"]:
+            lines.append(f"- {it['item_id']}（{it['category']}）：{it['question'][:40]}")
+        lines.append("")
+    lines.append("## 说明")
+    lines.append("")
+    lines.append("- 稳定性高不代表正确（5 次一样地错，方差为 0）")
+    lines.append("- n=5 只能区分“稳/不稳”，不能估计精确通过率（k=4 时 95% Wilson 区间约 [0.38, 0.96]）")
+    lines.append("- 恒 1 与恒 0 的方差贡献为 0，已单独列出，不混入平均方差")
+    lines.append("")
+    return "\n".join(lines)
+
+
 class _Tee:
     """把 stdout 同时写到文件和屏幕。
 
@@ -364,7 +578,14 @@ class _Tee:
                 pass
 
 
-async def main(limit: int | None, set_name: str, batch: str | None, type_filter: str | None) -> None:
+async def main(
+    limit: int | None,
+    set_name: str,
+    batch: str | None,
+    type_filter: str | None,
+    repeat: int = 1,
+    stability_dir: str | None = None,
+) -> None:
     settings = get_settings()
     items = load_eval_set(set_name, limit)
 
@@ -388,7 +609,20 @@ async def main(limit: int | None, set_name: str, batch: str | None, type_filter:
     print("=" * 72)
 
     embedder = Embedder.from_settings(settings)
-    vector_store = QdrantStore.from_settings(settings)
+
+    # VECTOR_BACKEND=memory 时用内存版向量库。
+    # 为什么需要：本机 Docker Desktop 不稳定（WSL 的 docker-desktop 启动后
+    # 几十秒自己退回 Stopped），Qdrant 起不来，稳定性实验不能卡在基础设施上。
+    # 接口已对齐（ensure_collection / count / search / get_page_chunks / close），
+    # Retriever 无感知。
+    if os.getenv("VECTOR_BACKEND", "").strip().lower() == "memory":
+        from app.infra.memory_store import InMemoryVectorStore
+
+        vector_store = InMemoryVectorStore.from_settings(settings, embedder)
+        print("[向量库] 内存版（不依赖 Docker / Qdrant）")
+    else:
+        vector_store = QdrantStore.from_settings(settings)
+
     await vector_store.ensure_collection()
     retriever = Retriever.from_infra(embedder, vector_store)
 
@@ -414,24 +648,155 @@ async def main(limit: int | None, set_name: str, batch: str | None, type_filter:
     results: list[ItemResult] = []
     started = time.perf_counter()
 
-    for idx, item in enumerate(items, start=1):
-        t0 = time.perf_counter()
-        r = await evaluate_one(item, loop, retriever, str(settings.trace_dir))
-        elapsed = int((time.perf_counter() - t0) * 1000)
-        results.append(r)
+    if repeat <= 1:
+        # ---- 原路径：每条跑一次（行为与改造前完全一致）----
+        for idx, item in enumerate(items, start=1):
+            t0 = time.perf_counter()
+            r = await evaluate_one(item, loop, retriever, str(settings.trace_dir))
+            elapsed = int((time.perf_counter() - t0) * 1000)
+            results.append(r)
 
-        flag = "OK" if r.action_correct else "XX"
-        print(
-            f"[{idx:>2}/{total}] {r.item_id:<4} {flag} "
-            f"stop={r.stop_reason:<15} steps={r.steps} "
-            f"kpt={r.keypoints_hit}/{r.keypoints_total} "
-            f"recall={int(r.recall_hit)} cite={int(r.citation_ok)} "
-            f"{elapsed}ms"
+            flag = "OK" if r.action_correct else "XX"
+            print(
+                f"[{idx:>2}/{total}] {r.item_id:<4} {flag} "
+                f"stop={r.stop_reason:<15} steps={r.steps} "
+                f"kpt={r.keypoints_hit}/{r.keypoints_total} "
+                f"recall={int(r.recall_hit)} cite={int(r.citation_ok)} "
+                f"{elapsed}ms"
+            )
+    else:
+        # ---- 稳定性路径：每条跑 repeat 次，结果追加到 runs.jsonl ----
+        stab_root = Path(stability_dir) if stability_dir else (ROOT / "data" / "stability")
+        runs_path = stab_root / "runs.jsonl"
+        done = load_done_keys(runs_path)
+        need = total * repeat - len(done)
+        print("")
+        print(f"[稳定性] {total} 条 × {repeat} 次 = {total * repeat} 次运行")
+        print(f"[稳定性] 已完成 {len(done)} 次，本次要跑 {need} 次")
+        print(f"[稳定性] 输出目录 {stab_root}")
+        print("")
+
+        # 为什么是 2 并发而不是 3：
+        #   TicketStore 写 SQLite，3 并发下容易撞 database is locked。
+        #   2 并发实测不锁，且比串行快一倍。
+        sem = asyncio.Semaphore(2)
+        finished = {"n": 0}
+
+        async def worker(item: dict, idx: int) -> None:
+            async with sem:
+                for k in range(repeat):
+                    if (item["id"], k) in done:
+                        continue
+                    t0 = time.perf_counter()
+                    r = await evaluate_one(
+                        item, loop, retriever, str(settings.trace_dir), run_index=k
+                    )
+                    elapsed = int((time.perf_counter() - t0) * 1000)
+                    passed = _is_passed(r)
+                    rec = {
+                        "item_id": item["id"],
+                        "run_index": k,
+                        "passed": passed,
+                        "answerable": r.answerable,
+                        "expected_action": r.expected_action,
+                        "stop_reason": r.stop_reason,
+                        "steps": r.steps,
+                        "keypoints_total": r.keypoints_total,
+                        "keypoints_hit": r.keypoints_hit,
+                        "recall_hit": bool(r.recall_hit),
+                        "citation_ok": r.citation_ok,
+                        "refused": bool(r.refused),
+                        "must_not_hits": r.must_not_hits,
+                        "action_correct": bool(r.action_correct),
+                        "tokens": r.tokens,
+                        "latency_ms": r.latency_ms,
+                        "error": r.error,
+                        "answer": r.answer,
+                        "elapsed_ms": elapsed,
+                    }
+                    append_jsonl(runs_path, rec)
+                    finished["n"] += 1
+                    print(
+                        f"[{finished['n']:>3}/{need}] {item['id']:<4} r{k} "
+                        f"{'OK' if passed else 'XX'} {elapsed}ms"
+                    )
+
+        await asyncio.gather(*[worker(it, i) for i, it in enumerate(items, 1)])
+
+        # 跑完从文件全量读回来（含历史运行），按条目分组
+        records = [
+            json.loads(ln)
+            for ln in runs_path.read_text(encoding="utf-8").splitlines()
+            if ln.strip()
+        ]
+        by_item: dict[str, dict] = {}
+        for rec in records:
+            iid = rec["item_id"]
+            slot = by_item.setdefault(
+                iid, {"item_id": iid, "runs": [], "pass_count": 0}
+            )
+            slot["runs"].append(bool(rec["passed"]))
+            if rec["passed"]:
+                slot["pass_count"] += 1
+
+        per_item: list[dict] = []
+        for item in items:
+            slot = by_item.get(item["id"])
+            if slot is None:
+                continue
+            n_ok = len(slot["runs"])
+            per_item.append(
+                {
+                    "item_id": item["id"],
+                    "question": item["question"],
+                    "category": item.get("_set") or item["type"],
+                    "runs": slot["runs"],
+                    "pass_count": slot["pass_count"],
+                    "pass_rate": slot["pass_count"] / n_ok if n_ok else 0.0,
+                    "n_runs_actual": n_ok,
+                }
+            )
+
+        summary = summarize_stability(per_item, repeat)
+        summary["run_at"] = datetime.now().astimezone().isoformat(timespec="seconds")
+        summary["elapsed_seconds"] = int(time.perf_counter() - started)
+
+        (stab_root / "per_item.jsonl").write_text(
+            "\n".join(json.dumps(x, ensure_ascii=False) for x in per_item) + "\n",
+            encoding="utf-8",
         )
+        (stab_root / "summary.json").write_text(
+            json.dumps(summary, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        (stab_root / "stability.md").write_text(
+            render_stability_markdown(summary, per_item), encoding="utf-8"
+        )
+
+        print("")
+        print(
+            f"稳定性：恒 1 {summary['stable_pass']} 条　"
+            f"不稳定 {summary['unstable']} 条　"
+            f"恒 0 {summary['stable_fail']} 条"
+        )
+        print(
+            f"平均通过率 {summary['mean_pass_rate']:.1%}　"
+            f"跨题 σ {summary['cross_item_sd']:.4f}　"
+            f"{repeat} 次极差 {summary['run_rate_range_pp']:.2f}pt"
+        )
+        print(f"-> {stab_root / 'stability.md'}")
+
+        results = []   # 稳定性路径不走常规报告
 
     elapsed_total = int(time.perf_counter() - started)
     print("")
     print(f"跑完 {total} 条，用时 {elapsed_total}s")
+
+    if repeat > 1:
+        await llm.aclose()
+        await vector_store.close()
+        sys.stdout = sys.__stdout__
+        log_fh.close()
+        return
 
     report = {
         "run_at": datetime.now().astimezone().isoformat(timespec="seconds"),
@@ -513,5 +878,18 @@ if __name__ == "__main__":
         default=None,
         help="只跑某一题型",
     )
+    parser.add_argument(
+        "--repeat",
+        type=int,
+        default=1,
+        help="同一题重复跑 N 次（>1 时进入稳定性实验，结果落到 --stability-dir）",
+    )
+    parser.add_argument(
+        "--stability-dir",
+        default=None,
+        help="稳定性实验输出目录（默认 data/stability）",
+    )
     args = parser.parse_args()
-    asyncio.run(main(args.limit, args.set_name, args.batch, args.type_filter))
+    asyncio.run(
+        main(args.limit, args.set_name, args.batch, args.type_filter, args.repeat, args.stability_dir)
+    )
