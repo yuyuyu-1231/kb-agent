@@ -2,7 +2,7 @@
 
 企业知识库问答 Agent：**自研 mini Agent Harness + 检索增强 + 低置信度转工单**。
 
-> **在线演示**：<http://47.93.237.92:8000>　访问口令 `kb-demo-2027`
+> **在线演示**：<https://myenzhe.com>　访问口令 `kb-demo-2027`
 >
 > 口令公开是演示环境的取舍：让访问者不用申请即可体验。
 > 背后是按量计费的 LLM，所以配了 20 次/分钟/IP 的限流。
@@ -122,10 +122,12 @@ python -m uvicorn app.main:app --port 8000
 | **ReAct** (Yao et al., ICLR 2023) | 主循环 | 思考-行动交替的范式；内核只负责工具调度与状态管理，「思考」交给模型隐式完成 |
 | **RAG** (Lewis et al., NeurIPS 2020) | 检索链路 | 检索增强生成的基本范式 |
 | **BGE** (BAAI, 2023) | 嵌入 | 直接使用 `bge-small-zh-v1.5`；query 侧加 instruction、passage 侧不加（非对称检索） |
+| **The components of agent memory** (Anthropic, 2026) | 记忆分层 | 四层结构（transcripts / memory notes / wiki / injected context）。本项目在**第一层（trace JSONL）与第四层（System Prompt）**；四级裁剪属 compaction，按该文定义**不算 memory** |
 
 **读过但未采用**：
 
 - **Self-RAG** 的反思式检索 —— 需要额外判别模型，当前数据规模不值得
+- **记忆分层的中间两层**（memory notes / wiki）—— 未做 dreaming；跨会话记忆目前只有 SQLite 保留最近 10 轮，够用但不叫"有记忆"
 
 ---
 
