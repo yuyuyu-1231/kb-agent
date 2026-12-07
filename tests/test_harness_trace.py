@@ -217,3 +217,62 @@ def test_finish_records_ticket_id(tmp_path: Path) -> None:
     tracer.finish(stop_reason="ticket_created", ticket_id="T-123")
     records = replay(tmp_path / "traces", tracer.trace_id)
     assert records[-1]["ticket_id"] == "T-123"
+
+
+# --------------------------------------------------------------------------- #
+# finish：question 与答案全文
+# --------------------------------------------------------------------------- #
+
+def test_finish_records_question(tmp_path: Path) -> None:
+    """question 直接进 JSONL —— 它短，而且要能直接 grep。"""
+    tracer = make_tracer(tmp_path)
+    tracer.finish(stop_reason="answered", question="年假有多少天？", answer="5 天")
+
+    records = replay(tmp_path / "traces", tracer.trace_id)
+    assert records[-1]["question"] == "年假有多少天？"
+
+
+def test_finish_stores_full_answer_in_artifact(tmp_path: Path) -> None:
+    """answer 全文进 artifact，JSONL 只留 200 字符预览。
+
+    这是记忆提炼（dreaming）的前提：判断一轮答得对不对，
+    往往要看后半段的结论和例外，只看开头会得出相反的结论。
+    """
+    tracer = make_tracer(tmp_path)
+    long_answer = "结论：年假 5 天。" + "补充说明" * 2000
+    tracer.finish(stop_reason="answered", question="年假多少天", answer=long_answer)
+
+    jsonl = next((tmp_path / "traces").glob("*.jsonl"))
+    raw = jsonl.read_text(encoding="utf-8")
+    assert "补充说明" * 2000 not in raw, "JSONL 里不该出现答案全文"
+    assert len(raw) < 2000, "final 记录也应该是摘要级别的体积"
+
+    records = replay(
+        tmp_path / "traces", tracer.trace_id, artifact_dir=tmp_path / "artifacts"
+    )
+    assert records[-1]["answer"] == long_answer
+    assert len(records[-1]["answer_preview"]) <= 200
+
+
+def test_finish_without_answer_writes_no_artifact(tmp_path: Path) -> None:
+    """answer 为空不落 artifact —— 熔断时存一个空文件只会污染目录。"""
+    tracer = make_tracer(tmp_path)
+    tracer.finish(stop_reason="max_steps")
+
+    records = replay(
+        tmp_path / "traces", tracer.trace_id, artifact_dir=tmp_path / "artifacts"
+    )
+    assert "answer" not in records[-1]
+    assert records[-1]["answer_digest"] == ""
+
+
+def test_finish_disabled_writes_no_artifact(tmp_path: Path) -> None:
+    """关闭时连 artifact 目录都不能创建。
+
+    finish 里必须先判 enabled 再存全文，顺序反了会在这个断言上暴露。
+    """
+    tracer = make_tracer(tmp_path, enabled=False)
+    tracer.finish(stop_reason="answered", question="q", answer="x" * 1000)
+
+    assert not (tmp_path / "traces").exists()
+    assert not (tmp_path / "artifacts").exists()

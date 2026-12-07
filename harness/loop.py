@@ -581,9 +581,18 @@ class AgentLoop:
                 answer = _DEGRADE_TEXT.get(stop_reason, "处理未完成。")
 
             try:
+                # question 要传：trace 里没有它，事后回放就只剩一堆工具调用，
+                # 无法还原「用户当时到底问了什么」。而这句话是后续
+                # 从 trace 提炼记忆时的主键。
+                #
+                # answer 传的是本轮的最终输出，可能是降级文案或未完成的半截
+                # 回答（cancelled 时）。区别看 extra 里的 cancelled 字段，
+                # 以及 stop_reason。注意这里存的是**未加中断标记**的原文，
+                # 标记只在写 memory 时追加 —— 两者用途不同，不要合并。
                 tracer.finish(
                     stop_reason=stop_reason.value,
                     answer=answer,
+                    question=question,
                     tokens=used_tokens,
                     ticket_id=ticket_id,
                     extra={

@@ -145,13 +145,36 @@ class Tracer:
         *,
         stop_reason: str,
         answer: str = "",
+        question: str = "",
         tokens: int = 0,
         ticket_id: str | None = None,
         extra: dict[str, Any] | None = None,
     ) -> None:
-        """记录结束状态。这是评估时按 stop_reason 分组统计的入口。"""
+        """记录结束状态。这是评估时按 stop_reason 分组统计的入口。
+
+        question 和 answer 的存法不一样，理由见方法内的注释。
+        """
         if not self.enabled:
             return
+
+        # 答案全文进 artifact，JSONL 只留 200 字符预览。
+        #
+        # 为什么 answer 必须存全文：
+        #   preview 只有 200 字符，而「这轮答得对不对」要看后半段
+        #   （结论、条件、例外通常都在后面）。做记忆提炼时只看到开头
+        #   等于没看到，会得出完全相反的判断 —— 比如把「手册未规定」
+        #   误判成「答出来了」。
+        #
+        # 为什么 question 直接进 JSONL：
+        #   用户问句通常 20-50 字，整条存下来不占空间，还能直接 grep。
+        #   它的价值是给每条 final 记录一个锚点 —— 没有它，事后回放
+        #   只看到调了一堆工具，不知道用户到底问了什么。
+        #
+        # 空 answer 不落 artifact：熔断时 answer 可能是空串，
+        #   存一个空文件只会污染 artifacts 目录。
+        answer_digest = ""
+        if answer:
+            answer_digest, _ = self._save_observation(answer)
 
         self._append({
             "trace_id": self.trace_id,
@@ -159,6 +182,8 @@ class Tracer:
             "step": self._step + 1,
             "ts": _now_iso(),
             "stop_reason": stop_reason,
+            "question": question,
+            "answer_digest": answer_digest,
             "answer_preview": (answer or "")[:200],
             "ticket_id": ticket_id,
             "tokens": tokens,
@@ -209,6 +234,28 @@ class Tracer:
 # 回放
 # --------------------------------------------------------------------------- #
 
+def _load_artifact(base: Path, digest: str) -> str | None:
+    """按 digest 取回 artifact 全文。取不到返回 None。
+
+    取不到有两种情况：digest 为空（这条记录本来就没存全文），
+    或文件丢了 / 坏了。两种都不该让回放失败 —— 回放是排查工具，
+    越宽松越好用。
+    """
+    if not digest:
+        return None
+
+    path = base / f"{digest}.json"
+    try:
+        if not path.exists():
+            return None
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+
+    content = payload.get("content", "")
+    return content if isinstance(content, str) else str(content)
+
+
 def replay(
     trace_dir: Path | str,
     trace_id: str,
@@ -247,16 +294,16 @@ def replay(
     if artifact_dir:
         art_base = Path(artifact_dir)
         for record in records:
-            digest = record.get("obs_digest")
-            if not digest:
-                continue
-            artifact = art_base / f"{digest}.json"
-            try:
-                if artifact.exists():
-                    payload = json.loads(artifact.read_text(encoding="utf-8"))
-                    record["observation"] = payload.get("content", "")
-            except (OSError, json.JSONDecodeError):
-                continue
+            # step 记录：把 observation 全文补回来
+            full_obs = _load_artifact(art_base, record.get("obs_digest", ""))
+            if full_obs is not None:
+                record["observation"] = full_obs
+
+            # final 记录：把 answer 全文补回来
+            # 和 obs 走同一套内容寻址，所以同一段答案被多次写入也只占一份
+            full_answer = _load_artifact(art_base, record.get("answer_digest", ""))
+            if full_answer is not None:
+                record["answer"] = full_answer
 
     return records
 
