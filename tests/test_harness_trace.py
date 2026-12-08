@@ -5,7 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
-from harness.trace import Tracer, list_trace_ids, replay
+from harness.trace import Tracer, list_trace_ids, replay, replay_session
 
 
 def make_tracer(tmp_path: Path, **kwargs) -> Tracer:
@@ -276,3 +276,81 @@ def test_finish_disabled_writes_no_artifact(tmp_path: Path) -> None:
 
     assert not (tmp_path / "traces").exists()
     assert not (tmp_path / "artifacts").exists()
+
+
+# --------------------------------------------------------------------------- #
+# session_id：写入、覆盖、按会话回放
+# --------------------------------------------------------------------------- #
+
+def test_session_id_recorded_on_every_record(tmp_path: Path) -> None:
+    """一次 run 的所有记录都要带 session_id，不只 final。
+
+    只写 final 不够：中途崩溃时没有 final，这轮对话就与会话失联了。
+    """
+    tracer = make_tracer(tmp_path, session_id="sess-001")
+    tracer.step(tool="search_knowledge", observation="x")
+    tracer.finish(stop_reason="answered", question="q", answer="a")
+
+    records = replay(tmp_path / "traces", tracer.trace_id)
+    assert len(records) == 2
+    assert [r["session_id"] for r in records] == ["sess-001", "sess-001"]
+
+
+def test_session_id_defaults_to_empty(tmp_path: Path) -> None:
+    """不传 session_id 时落盘空串 —— 不是缺字段，也不是 null。"""
+    tracer = make_tracer(tmp_path)
+    tracer.step(tool="x")
+    tracer.finish(stop_reason="answered")
+
+    records = replay(tmp_path / "traces", tracer.trace_id)
+    assert all(r["session_id"] == "" for r in records)
+
+
+def test_finish_can_override_session_id(tmp_path: Path) -> None:
+    """finish 显式传入的值优先于构造时的值。
+
+    收尾时 loop 手里有权威的 session_id，让它覆盖比
+    依赖三个构造分支都记得传更可靠。
+    """
+    tracer = make_tracer(tmp_path, session_id="stale")
+    tracer.finish(stop_reason="answered", session_id="authoritative")
+
+    records = replay(tmp_path / "traces", tracer.trace_id)
+    assert records[-1]["session_id"] == "authoritative"
+
+
+def test_replay_session_returns_turns_in_write_order(tmp_path: Path) -> None:
+    """按 session_id 能取回多轮问答，且顺序是写入顺序。
+
+    三轮写在同一秒内（ts 相同），所以这条测试同时在守
+    「用 (文件名, 行号) 排序」这个决定 —— 换成按 ts 排会随机失败。
+    """
+    t1 = make_tracer(tmp_path, session_id="sess-A")
+    t1.step(tool="search_knowledge", observation="第一轮检索")
+    t1.finish(stop_reason="answered", question="Q1", answer="A1")
+
+    other = make_tracer(tmp_path, session_id="sess-B")
+    other.finish(stop_reason="answered", question="QB", answer="AB")
+
+    t2 = make_tracer(tmp_path, session_id="sess-A")
+    t2.finish(stop_reason="answered", question="Q2", answer="A2")
+
+    records = replay_session(
+        tmp_path / "traces", "sess-A", artifact_dir=tmp_path / "artifacts"
+    )
+
+    questions = [r["question"] for r in records if r["kind"] == "final"]
+    assert questions == ["Q1", "Q2"]
+    assert all(r["session_id"] == "sess-A" for r in records)
+    assert all(r.get("question") != "QB" for r in records), "别的会话不能被捞进来"
+    # artifact 回填也要生效
+    assert records[0]["observation"] == "第一轮检索"
+
+
+def test_replay_session_unknown_or_empty_returns_empty(tmp_path: Path) -> None:
+    tracer = make_tracer(tmp_path, session_id="sess-A")
+    tracer.finish(stop_reason="answered")
+
+    assert replay_session(tmp_path / "traces", "nope") == []
+    assert replay_session(tmp_path / "traces", "") == []
+    assert replay_session(tmp_path / "no-such-dir", "sess-A") == []

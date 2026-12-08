@@ -85,11 +85,17 @@ class Tracer:
         trace_dir: Path | str,
         artifact_dir: Path | str,
         trace_id: str | None = None,
+        session_id: str = "",
         enabled: bool = True,
     ) -> None:
         self.trace_dir = Path(trace_dir)
         self.artifact_dir = Path(artifact_dir)
         self.trace_id = trace_id or uuid.uuid4().hex
+        # 会话 id 存在实例上，而不是让每个 step 逐条传：
+        # 一次 run 必然属于同一个会话，逐条传只会让调用方重复几十遍，
+        # 而且漏传一次就断链 —— 断链的表现是「部分行查不到会话」，
+        # 事后排查非常费劲。
+        self.session_id = session_id
         self.enabled = enabled
         self._step = 0
         self._started = time.perf_counter()
@@ -125,6 +131,7 @@ class Tracer:
 
         self._append({
             "trace_id": self.trace_id,
+            "session_id": self.session_id,
             "kind": "step",
             "step": self._step,
             "ts": _now_iso(),
@@ -146,6 +153,7 @@ class Tracer:
         stop_reason: str,
         answer: str = "",
         question: str = "",
+        session_id: str | None = None,
         tokens: int = 0,
         ticket_id: str | None = None,
         extra: dict[str, Any] | None = None,
@@ -153,9 +161,17 @@ class Tracer:
         """记录结束状态。这是评估时按 stop_reason 分组统计的入口。
 
         question 和 answer 的存法不一样，理由见方法内的注释。
+        session_id 默认沿用构造时传入的值，显式传入则覆盖 —— 理由见下方。
         """
         if not self.enabled:
             return
+
+        # 为什么留一个「构造时传 + finish 可覆盖」的双入口：
+        #   Tracer 的构造点有三个分支（正常、未配置 trace_dir、测试注入 factory），
+        #   只要有一个分支忘了传，这个字段就会静默变成空串，而且不报错。
+        #   而 run_stream 收尾时手里一定握着权威的 session_id，
+        #   让它显式传一次，等于在唯一必经的位置兜了个底。
+        sid = self.session_id if session_id is None else session_id
 
         # 答案全文进 artifact，JSONL 只留 200 字符预览。
         #
@@ -178,6 +194,7 @@ class Tracer:
 
         self._append({
             "trace_id": self.trace_id,
+            "session_id": sid,
             "kind": "final",
             "step": self._step + 1,
             "ts": _now_iso(),
@@ -256,6 +273,31 @@ def _load_artifact(base: Path, digest: str) -> str | None:
     return content if isinstance(content, str) else str(content)
 
 
+def _restore_artifacts(
+    records: list[dict[str, Any]],
+    artifact_dir: Path | str | None,
+) -> None:
+    """把 observation / answer 的全文从 artifact 回填到记录里（原地修改）。
+
+    两个键分开判断，因为它们的来源不同：
+      - obs_digest 来自 step 记录（工具返回的原文）
+      - answer_digest 来自 final 记录（整段答案）
+    一条记录最多只有其中一个，所以两个都试一遍是安全的。
+    """
+    if not artifact_dir:
+        return
+
+    art_base = Path(artifact_dir)
+    for record in records:
+        full_obs = _load_artifact(art_base, record.get("obs_digest", ""))
+        if full_obs is not None:
+            record["observation"] = full_obs
+
+        full_answer = _load_artifact(art_base, record.get("answer_digest", ""))
+        if full_answer is not None:
+            record["answer"] = full_answer
+
+
 def replay(
     trace_dir: Path | str,
     trace_id: str,
@@ -291,20 +333,55 @@ def replay(
 
     records.sort(key=lambda r: r.get("step", 0))
 
-    if artifact_dir:
-        art_base = Path(artifact_dir)
-        for record in records:
-            # step 记录：把 observation 全文补回来
-            full_obs = _load_artifact(art_base, record.get("obs_digest", ""))
-            if full_obs is not None:
-                record["observation"] = full_obs
+    _restore_artifacts(records, artifact_dir)
+    return records
 
-            # final 记录：把 answer 全文补回来
-            # 和 obs 走同一套内容寻址，所以同一段答案被多次写入也只占一份
-            full_answer = _load_artifact(art_base, record.get("answer_digest", ""))
-            if full_answer is not None:
-                record["answer"] = full_answer
 
+def replay_session(
+    trace_dir: Path | str,
+    session_id: str,
+    artifact_dir: Path | str | None = None,
+) -> list[dict[str, Any]]:
+    """按 session_id 取回这个会话的所有记录，按**写入顺序**排列。
+
+    和 replay 的区别：
+      - replay 按 trace_id 取 —— 拿到的是「一轮问答」内部的步骤序列
+      - replay_session 按 session_id 取 —— 拿到的是「多轮问答」的拼接
+
+    记忆提炼要的是后者：只看一轮看不出「用户有什么固定说法」，
+    必须跨轮次才能发现重复出现的约定。
+
+    排序为什么用 (文件名, 行号) 而不是 ts：
+      ts 只有秒级精度，同一秒内的两轮会撞在一起，排序就退化成随机；
+      而文件名是日期、行号是 append 顺序，(文件名, 行号) 恰好等于真实写入顺序。
+      跨 run 的 step 序号会从 1 重新开始，所以也不能用它排。
+    """
+    collected: list[tuple[str, int, dict[str, Any]]] = []
+    base = Path(trace_dir)
+
+    if not session_id or not base.exists():
+        return []
+
+    for path in sorted(base.glob("*.jsonl")):
+        try:
+            with path.open(encoding="utf-8") as handle:
+                for lineno, line in enumerate(handle):
+                    line = line.strip()
+                    if not line:
+                        continue
+                    try:
+                        record = json.loads(line)
+                    except json.JSONDecodeError:
+                        continue
+                    if record.get("session_id") == session_id:
+                        collected.append((path.name, lineno, record))
+        except OSError:
+            continue
+
+    collected.sort(key=lambda item: (item[0], item[1]))
+    records = [record for _, _, record in collected]
+
+    _restore_artifacts(records, artifact_dir)
     return records
 
 

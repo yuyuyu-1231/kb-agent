@@ -347,6 +347,106 @@ async def test_trace_written(tmp_path: Path, registry: ToolRegistry) -> None:
     assert tool_steps[0]["observation"]          # artifact 已恢复全文
 
 
+async def test_trace_carries_session_id(
+    tmp_path: Path, registry: ToolRegistry
+) -> None:
+    """session_id 要落到每一条记录上，包括 step。
+
+    没有它，多轮对话无法按会话聚合 —— 而记忆提炼的第一步
+    就是按会话把回放取回来。
+    """
+    llm = FakeLLM(
+        call("search_knowledge", {"query": "年假"}),
+        text("答案[1]"),
+    )
+    loop = make_loop(
+        llm, registry,
+        trace_dir=tmp_path / "traces",
+        artifact_dir=tmp_path / "artifacts",
+    )
+
+    result = await loop.run("年假几天", session_id="sess-xyz")
+
+    records = replay(tmp_path / "traces", result.trace_id)
+    assert len(records) >= 3                    # step + 工具 + final
+    assert all(r.get("session_id") == "sess-xyz" for r in records)
+
+
+async def test_trace_session_id_empty_when_not_passed(
+    tmp_path: Path, registry: ToolRegistry
+) -> None:
+    """不传 session_id 时落空串，而不是漏字段。"""
+    llm = FakeLLM(text("ok"))
+    loop = make_loop(llm, registry, trace_dir=tmp_path / "traces")
+
+    result = await loop.run("问题")
+
+    records = replay(tmp_path / "traces", result.trace_id)
+    assert all(r.get("session_id") == "" for r in records)
+
+
+async def test_result_splits_llm_and_tool_ms(
+    tmp_path: Path, registry: ToolRegistry
+) -> None:
+    """LLM 和工具耗时必须分开记，否则无法归因。
+
+    FakeLLM 是即时返回，所以绝对值很小；这里只验证字段存在、非负，
+    且两者之和不超总耗时（超了就说明计时区间重叠了）。
+    """
+    llm = FakeLLM(
+        call("search_knowledge", {"query": "年假"}),
+        text("答案[1]"),
+    )
+    loop = make_loop(
+        llm, registry,
+        trace_dir=tmp_path / "traces",
+        artifact_dir=tmp_path / "artifacts",
+    )
+
+    result = await loop.run("年假几天", session_id="sess-ms")
+
+    assert result.llm_ms >= 0
+    assert result.tool_ms >= 0
+    assert result.llm_ms + result.tool_ms <= result.latency_ms
+    assert result.to_dict()["llm_ms"] == result.llm_ms
+    assert result.to_dict()["tool_ms"] == result.tool_ms
+
+
+async def test_trace_llm_steps_carry_latency_and_phase(
+    tmp_path: Path, registry: ToolRegistry
+) -> None:
+    """LLM 步骤带 phase=llm 和 ttft_ms，工具步骤不带 phase。
+
+    这是评估侧区分两类耗时的唯一依据：
+      工具步骤用 tool != '' 识别，LLM 步骤用 phase == 'llm' 识别。
+    """
+    llm = FakeLLM(
+        call("search_knowledge", {"query": "年假"}),
+        text("答案[1]"),
+    )
+    loop = make_loop(
+        llm, registry,
+        trace_dir=tmp_path / "traces",
+        artifact_dir=tmp_path / "artifacts",
+    )
+
+    result = await loop.run("年假几天", session_id="sess-ms")
+    records = replay(tmp_path / "traces", result.trace_id)
+
+    llm_steps = [r for r in records if r.get("phase") == "llm"]
+    tool_steps = [r for r in records if r.get("tool")]
+
+    assert len(llm_steps) == 2, "两轮 LLM：决定调工具 + 收敛"
+    # 第一轮「决定调工具」没有文本输出（content=None），所以 ttft 是 None；
+    # 字段仍然存在，只是值为 None。这是正确行为，不是漏记。
+    assert "ttft_ms" in llm_steps[0]
+    assert llm_steps[0]["ttft_ms"] is None
+    # 第二轮真正吐字了，必须有首字时间
+    assert llm_steps[-1]["ttft_ms"] is not None
+    assert len(tool_steps) == 1
+    assert all("phase" not in r for r in tool_steps)
+
+
 async def test_trace_disabled_when_no_dir(registry: ToolRegistry) -> None:
     llm = FakeLLM(text("ok"))
     loop = make_loop(llm, registry)

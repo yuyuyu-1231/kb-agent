@@ -224,6 +224,11 @@ class AgentResult:
     steps: int = 0
     latency_ms: int = 0
     tokens: int = 0
+    # 耗时拆分。latency_ms 是总壁钟时间，下面两个是它的主要构成：
+    #   latency_ms ≈ llm_ms + tool_ms + 其他（裁剪/守护/序列化）
+    # 对不上就说明有环节漏计了，这本身是个有用的信号。
+    llm_ms: int = 0
+    tool_ms: int = 0
     detail: str = ""
     session_id: str = ""
 
@@ -238,6 +243,8 @@ class AgentResult:
             "ticket_id": self.ticket_id,
             "steps": self.steps,
             "latency_ms": self.latency_ms,
+            "llm_ms": self.llm_ms,
+            "tool_ms": self.tool_ms,
             "tokens": self.tokens,
             "detail": self.detail,
             "session_id": self.session_id,
@@ -375,7 +382,7 @@ class AgentLoop:
         「测试通过」不再等于「上线能跑」。
         """
         started = time.perf_counter()
-        tracer = self._make_tracer()
+        tracer = self._make_tracer(session_id)
         guard = Guard(
             max_steps=self.max_steps,
             token_budget=self.token_budget,
@@ -385,6 +392,11 @@ class AgentLoop:
         messages = await self._build_messages(question, session_id)
         used_tokens = 0
         steps = 0
+        # 耗时拆分：LLM 和工具分开累加，最后要能对上 result.latency_ms。
+        # 为什么必须拆：整体 P95 超标时，只有这个拆分能回答
+        # 「是模型慢，还是工具慢」—— 两者优化方向完全不同。
+        llm_ms_total = 0
+        tool_ms_total = 0
         answer = ""
         detail = ""
         citation_registry = CitationRegistry()
@@ -432,11 +444,21 @@ class AgentLoop:
                 finish_reason = ""
                 prompt_tokens = 0
                 completion_tokens = 0
+
+                # 计时起点。TTFT 单独记，因为「模型慢」和「输出长」
+                # 在总耗时上长得一模一样，只有首字时间能区分：
+                #   TTFT 8 秒               → 模型卡住，查网络/限流/输入过长
+                #   TTFT 0.5 秒 + 生成 7.5 秒 → 输出太长，查 max_tokens/提示词
+                llm_started = time.perf_counter()
+                first_token_at: float | None = None
+
                 try:
                     async for delta in self.llm.chat_stream(
                         messages, self.registry.schemas()
                     ):
                         if delta.content:
+                            if first_token_at is None:
+                                first_token_at = time.perf_counter()
                             text_parts.append(delta.content)
                             partial_text += delta.content
                             yield AgentEvent("token", {"text": delta.content})
@@ -449,10 +471,23 @@ class AgentLoop:
                         if delta.completion_tokens:
                             completion_tokens = delta.completion_tokens
                 except Exception as exc:  # noqa: BLE001 - 网络/限流都可能抛
+                    llm_ms = int((time.perf_counter() - llm_started) * 1000)
+                    llm_ms_total += llm_ms
                     stop_reason = StopReason.LLM_ERROR
                     detail = f"{type(exc).__name__}: {exc}"
-                    tracer.step(tool="__llm__", ok=False, observation=detail)
+                    tracer.step(
+                        tool="__llm__", ok=False, latency_ms=llm_ms,
+                        observation=detail,
+                    )
                     break
+
+                llm_ms = int((time.perf_counter() - llm_started) * 1000)
+                llm_ms_total += llm_ms
+                ttft_ms = (
+                    int((first_token_at - llm_started) * 1000)
+                    if first_token_at is not None
+                    else None
+                )
 
                 response = LLMResponse(
                     content="".join(text_parts),
@@ -472,7 +507,12 @@ class AgentLoop:
                         stop_reason = StopReason.TICKET_CREATED
                     else:
                         stop_reason = StopReason.ANSWERED
-                    tracer.step(thought=answer, tokens=response.total_tokens)
+                    tracer.step(
+                        thought=answer,
+                        tokens=response.total_tokens,
+                        latency_ms=llm_ms,
+                        extra={"phase": "llm", "ttft_ms": ttft_ms},
+                    )
                     break
 
                 # ⑤ 把 assistant 消息写回历史，再逐个执行工具
@@ -480,7 +520,12 @@ class AgentLoop:
                 tracer.step(
                     thought=response.content or "[决定调用工具]",
                     tokens=response.total_tokens,
-                    extra={"tool_calls": [tc.name for tc in response.tool_calls]},
+                    latency_ms=llm_ms,
+                    extra={
+                        "phase": "llm",
+                        "ttft_ms": ttft_ms,
+                        "tool_calls": [tc.name for tc in response.tool_calls],
+                    },
                 )
 
                 halted = False
@@ -539,6 +584,7 @@ class AgentLoop:
                         observation=result.content if result.ok else result.error,
                         extra=step_extra or None,
                     )
+                    tool_ms_total += result.latency_ms
 
                     # ⑧ 结果语义：由 ToolSpec.result_kind 声明，不再硬编码工具名。
                     #
@@ -593,6 +639,7 @@ class AgentLoop:
                     stop_reason=stop_reason.value,
                     answer=answer,
                     question=question,
+                    session_id=session_id,
                     tokens=used_tokens,
                     ticket_id=ticket_id,
                     extra={
@@ -654,6 +701,8 @@ class AgentLoop:
                 ticket_id=ticket_id,
                 steps=steps,
                 latency_ms=elapsed_ms,
+                llm_ms=llm_ms_total,
+                tool_ms=tool_ms_total,
                 tokens=used_tokens,
                 detail=detail,
                 session_id=session_id,
@@ -829,12 +878,26 @@ class AgentLoop:
 
     # ---------------------------------------------------------------- 内部
 
-    def _make_tracer(self) -> Tracer:
+    def _make_tracer(self, session_id: str = "") -> Tracer:
+        """建本次 run 的 tracer。
+
+        session_id 由 run_stream 传进来，再落到 Tracer 实例上，
+        这样 step 和 finish 都能自动带上，不用每个调用点重复传。
+
+        tracer_factory 分支不接收 session_id：factory 是给调用方
+        完全自建 tracer 用的（测试注入），它自己知道要带什么。
+        """
         if self._tracer_factory is not None:
             return self._tracer_factory()
         if self.trace_dir is None:
-            return Tracer(trace_dir=".", artifact_dir=".", enabled=False)
+            return Tracer(
+                trace_dir=".",
+                artifact_dir=".",
+                session_id=session_id,
+                enabled=False,
+            )
         return Tracer(
             trace_dir=self.trace_dir,
             artifact_dir=self.artifact_dir or self.trace_dir,
+            session_id=session_id,
         )

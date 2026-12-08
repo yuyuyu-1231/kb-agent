@@ -178,6 +178,8 @@ async def evaluate_one(
     r.stop_reason = result.stop_reason.value
     r.steps = result.steps
     r.latency_ms = result.latency_ms
+    r.llm_ms = result.llm_ms
+    r.tool_ms = result.tool_ms
     r.tokens = result.tokens
     r.ticket_id = result.ticket_id
     r.cited_pages = [c.page_no for c in result.citations if c.page_no is not None]
@@ -221,6 +223,14 @@ async def evaluate_one(
             for rec in records
             if rec.get("tool") and not str(rec.get("tool")).startswith("__")
         ]
+        # TTFT 只在 trace 里有（AgentResult 不带它，那是单步指标）。
+        # 必须跳过 ttft 为 None 的 LLM 步骤：模型「决定调工具」那一轮
+        # 通常不输出文本（content=None），它的 ttft 就是 None。
+        # 如果只取第一条 phase==llm，大量题会被误判成「没有 TTFT 样本」。
+        for rec in records:
+            if rec.get("phase") == "llm" and rec.get("ttft_ms") is not None:
+                r.ttft_ms = rec.get("ttft_ms")
+                break
     except Exception:  # noqa: BLE001
         pass
 
@@ -266,6 +276,18 @@ def render_markdown(report: dict) -> str:
     lines.append(f"| L3 | 平均步数 | {s['L3_avg_steps']} | 每题的 LLM 调用轮数 |")
     lines.append(f"| L4 | 延迟 P50 | {s['L4_latency_p50_ms']:.0f} ms | |")
     lines.append(f"| L4 | 延迟 P95 | **{s['L4_latency_p95_ms']:.0f} ms** | |")
+    lines.append(
+        f"| L4 | 其中 LLM | {s['L4_llm_ms_total']} ms "
+        f"({s['L4_llm_ratio']:.1%}) | 全部题的 LLM 耗时合计 |"
+    )
+    lines.append(
+        f"| L4 | 其中工具 | {s['L4_tool_ms_total']} ms "
+        f"({s['L4_tool_ratio']:.1%}) | 全部题的工具耗时合计 |"
+    )
+    lines.append(
+        f"| L4 | TTFT P50 / P95 | {s['L4_ttft_p50_ms']:.0f} / "
+        f"{s['L4_ttft_p95_ms']:.0f} ms | 首字时间，区分「模型卡」与「输出长」 |"
+    )
     lines.append(f"| L4 | 平均 token | {s['L4_avg_tokens']:.0f} | |")
     lines.append(
         f"| L4 | 无效成本占比 | **{s['L4_wasted_cost_ratio']:.1%}** "

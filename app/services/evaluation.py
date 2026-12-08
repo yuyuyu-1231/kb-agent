@@ -119,6 +119,12 @@ class ItemResult:
     # L4
     latency_ms: int = 0
     tokens: int = 0
+    # 耗时拆分：latency_ms ≈ llm_ms + tool_ms + 其他（裁剪/守护/序列化）。
+    # TTFT 是首字时间，用来区分「模型卡住」和「输出太长」——
+    # 两者在总耗时上长得一模一样，优化方向却完全不同。
+    llm_ms: int = 0
+    tool_ms: int = 0
+    ttft_ms: int | None = None
 
     # 诊断
     error: str = ""
@@ -160,6 +166,9 @@ class ItemResult:
             "action_correct": self.action_correct,
             "ticket_id": self.ticket_id,
             "latency_ms": self.latency_ms,
+            "llm_ms": self.llm_ms,
+            "tool_ms": self.tool_ms,
+            "ttft_ms": self.ttft_ms,
             "tokens": self.tokens,
             "error": self.error,
         }
@@ -395,6 +404,17 @@ def aggregate(results: list[ItemResult]) -> dict[str, Any]:
     wasted_tokens = sum(r.tokens for r in results if r.stop_reason in WASTED_STOP_REASONS)
     wasted_ratio = wasted_tokens / total_tokens if total_tokens else 0.0
 
+    # 耗时归因：把总延迟拆成 LLM / 工具，剩下的是裁剪、守护、序列化等。
+    # 用总和相除而不是逐条算比例再平均：要回答的是「整体时间花在哪」，
+    # 这是按时间加权的口径，不是每道题的等权平均。
+    llm_total = sum(r.llm_ms for r in results)
+    tool_total = sum(r.tool_ms for r in results)
+    latency_total = sum(latencies)
+    llm_ratio = llm_total / latency_total if latency_total else 0.0
+    tool_ratio = tool_total / latency_total if latency_total else 0.0
+    # TTFT 只对「确实吐了字」的题有值（直接返回 tool_calls 的题没有首字）
+    ttft_values = [r.ttft_ms for r in results if r.ttft_ms is not None]
+
     # ---- 按 stop_reason 拆成本（SPEC 5.6）----
     cost_by_reason: dict[str, dict[str, float]] = {}
     for r in results:
@@ -433,6 +453,13 @@ def aggregate(results: list[ItemResult]) -> dict[str, Any]:
         "L4_latency_p50_ms": round(_percentile(latencies, 0.50), 1),
         "L4_latency_p95_ms": round(_percentile(latencies, 0.95), 1),
         "L4_latency_max_ms": max(latencies) if latencies else 0,
+        # 归因：llm_ms_total + tool_ms_total 应按近 latency_total
+        "L4_llm_ms_total": llm_total,
+        "L4_tool_ms_total": tool_total,
+        "L4_llm_ratio": round(llm_ratio, 4),
+        "L4_tool_ratio": round(tool_ratio, 4),
+        "L4_ttft_p50_ms": round(_percentile(ttft_values, 0.50), 1),
+        "L4_ttft_p95_ms": round(_percentile(ttft_values, 0.95), 1),
         "L4_avg_tokens": round(total_tokens / total, 1),
         "L4_total_tokens": total_tokens,
         "L4_wasted_tokens": wasted_tokens,
@@ -462,6 +489,8 @@ def _aggregate_groups(groups: dict[str, list[ItemResult]]) -> dict[str, dict[str
             ),
             "avg_steps": round(sum(r.steps for r in group) / len(group), 2),
             "avg_latency_ms": round(sum(r.latency_ms for r in group) / len(group), 1),
+            "avg_llm_ms": round(sum(r.llm_ms for r in group) / len(group), 1),
+            "avg_tool_ms": round(sum(r.tool_ms for r in group) / len(group), 1),
             "avg_tokens": round(sum(r.tokens for r in group) / len(group), 0),
             "hallucination_count": sum(1 for r in group if r.hallucinated),
         }
