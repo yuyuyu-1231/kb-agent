@@ -447,6 +447,62 @@ async def test_trace_llm_steps_carry_latency_and_phase(
     assert all("phase" not in r for r in tool_steps)
 
 
+async def test_result_records_max_context_tokens(
+    tmp_path: Path, registry: ToolRegistry
+) -> None:
+    """单轮上下文峰值要被记下来，并且写进 trace 的 final 记录。
+
+    为什么要它：现有 trace 只在 trimmed=True 时写一行 [context]，
+    而那恰恰漏掉了「没超预算但在退化区间里跑」的样本 ——
+    后者才是 context rot 的高发区。
+    """
+    llm = FakeLLM(
+        call("search_knowledge", {"query": "年假"}),
+        text("答案[1]"),
+    )
+    loop = make_loop(
+        llm, registry,
+        trace_dir=tmp_path / "traces",
+        artifact_dir=tmp_path / "artifacts",
+    )
+
+    result = await loop.run("年假几天", session_id="sess-ctx")
+
+    assert result.max_context_tokens > 0
+    assert result.to_dict()["max_context_tokens"] == result.max_context_tokens
+
+    records = replay(tmp_path / "traces", result.trace_id)
+    final = [r for r in records if r["kind"] == "final"][-1]
+    assert final["max_context_tokens"] == result.max_context_tokens
+
+
+async def test_max_context_tokens_is_pre_trim(
+    tmp_path: Path, registry: ToolRegistry
+) -> None:
+    """裁剪发生时，记录的是**裁前**大小。
+
+    如果误用 estimated_tokens（裁后），这个值会被压到预算以内，
+    就失去了「模型本来面对多长上下文」的意义 ——
+    而 rot 恰恰是那些被裁掉的内容造成的。
+    """
+    llm = FakeLLM(
+        call("search_knowledge", {"query": "x" * 500}),
+        text("ok"),
+    )
+    loop = make_loop(
+        llm, registry,
+        token_budget=50,
+        trace_dir=tmp_path / "traces",
+        artifact_dir=tmp_path / "artifacts",
+    )
+
+    result = await loop.run("问题")
+
+    # 预算 50 时必然触发裁剪（光 system prompt 就 400+ token），
+    # 但峰值应该远大于预算，因为记的是裁前。
+    assert result.max_context_tokens > 50
+
+
 async def test_trace_disabled_when_no_dir(registry: ToolRegistry) -> None:
     llm = FakeLLM(text("ok"))
     loop = make_loop(llm, registry)

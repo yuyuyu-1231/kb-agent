@@ -229,6 +229,10 @@ class AgentResult:
     # 对不上就说明有环节漏计了，这本身是个有用的信号。
     llm_ms: int = 0
     tool_ms: int = 0
+    # 本次 run 里单轮上下文的最大估算值（裁前）。
+    # 用于回答「是否在 context rot 区间里运行」——
+    # 现有指标只有总 token，看不出单轮峰值。
+    max_context_tokens: int = 0
     detail: str = ""
     session_id: str = ""
 
@@ -245,6 +249,7 @@ class AgentResult:
             "latency_ms": self.latency_ms,
             "llm_ms": self.llm_ms,
             "tool_ms": self.tool_ms,
+            "max_context_tokens": self.max_context_tokens,
             "tokens": self.tokens,
             "detail": self.detail,
             "session_id": self.session_id,
@@ -397,6 +402,11 @@ class AgentLoop:
         # 「是模型慢，还是工具慢」—— 两者优化方向完全不同。
         llm_ms_total = 0
         tool_ms_total = 0
+        # 上下文峰值（裁前估算值）。
+        # 为什么要它：现有 trace 只在 trimmed=True 时写一行，
+        # 而那恰恰漏掉了「没超预算但在退化区间里跑」的样本。
+        # 记下每轮的原始大小，才能回答「我的题到底在多长的上下文里跑」。
+        max_context_tokens = 0
         answer = ""
         detail = ""
         citation_registry = CitationRegistry()
@@ -414,6 +424,10 @@ class AgentLoop:
                 # ① 上下文裁剪
                 fit = self.context.fit(messages)
                 messages = fit.messages
+                # 用 original_tokens（裁前）而不是 estimated_tokens（裁后）：
+                # 要量的是「模型实际面对了多长的上下文」，
+                # 裁剪只是事后的补救，不改变它本来就到了这个尺寸。
+                max_context_tokens = max(max_context_tokens, fit.original_tokens)
                 # 注意：这里不用 fit.estimated_tokens 去更新 used_tokens。
                 # 两者语义不同：
                 #   fit.estimated_tokens = 本次请求的上下文**大小**
@@ -646,6 +660,7 @@ class AgentLoop:
                         "steps": steps,
                         "detail": detail,
                         "cancelled": cancelled,
+                        "max_context_tokens": max_context_tokens,
                     },
                 )
             except Exception:  # noqa: BLE001
@@ -703,6 +718,7 @@ class AgentLoop:
                 latency_ms=elapsed_ms,
                 llm_ms=llm_ms_total,
                 tool_ms=tool_ms_total,
+                max_context_tokens=max_context_tokens,
                 tokens=used_tokens,
                 detail=detail,
                 session_id=session_id,
