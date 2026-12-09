@@ -176,6 +176,9 @@ docs/           设计文档与开发记录
 | `docs/REDIS.md` | 限流迁 Redis：Lua/TIME/滑窗的原理、追问链、业界对比 |
 | `docs/MCP.md` | MCP Server + Client：stdio/命名规范/生命周期、追问链、业界对比 |
 | `docs/RERANK.md` | cross-encoder 重排：为什么默认关、三版语料对比、增益归零的原因、追问链 |
+| `docs/STABILITY.md` | 评测稳定性：181 条 × 5 次 = 905 次运行，恒 1 / 不稳定 / 恒 0 三分类，改标注后的二轮对照 |
+| `docs/LATENCY.md` | 延迟归因：LLM 97.7% / 工具 1.7%，TTFT 与总延迟分开看，延迟随步数超线性 |
+| `docs/CONTEXT_ROT.md` | 上下文退化适用性判定：外部 20K token 起点 vs 本项目峰值中位 1268，判定不适用并给出依据 |
 | `docs/DEPLOY.md` | 公网部署手册（含真机踩过的坑） |
 | `docs/PROGRESS.md` | 完整开发记录：逐轮验收数据、验证缺口、决策依据 |
 | `docs/BASELINE.md` | 评估基线 |
