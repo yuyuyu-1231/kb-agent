@@ -364,6 +364,7 @@ class MySQLTicketStore:
         summary: str = "",
         evidence: str = "",
         session_id: str = "",
+        context_summary: str = "",
     ) -> dict[str, Any]:
         if not title or not title.strip():
             raise ValueError("title 不能为空")
@@ -384,11 +385,12 @@ class MySQLTicketStore:
                             """
                             INSERT INTO tickets
                                 (id, session_id, title, category, priority,
-                                 summary, evidence, status, created_at, updated_at)
-                            VALUES (%s, %s, %s, %s, %s, %s, %s, 'open', %s, %s)
+                                 summary, evidence, context_summary, status,
+                                 created_at, updated_at)
+                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, 'open', %s, %s)
                             """,
                             (ticket_id, session_id, title.strip(), category,
-                             priority, summary, evidence, now, now),
+                             priority, summary, evidence, context_summary, now, now),
                         )
                 return ticket_id
             finally:
@@ -396,6 +398,31 @@ class MySQLTicketStore:
 
         ticket_id = _with_retry(_run)
         return self.get(ticket_id) or {}
+
+    def update_context(self, ticket_id: str, session_id: str, context_summary: str) -> bool:
+        """建单后补写会话上下文快照。返回是否命中记录。
+
+        这个方法必须和 SQLite 版 `TicketStore.update_context` 保持同名同签名：
+        类注释里写的「方法签名完全一致」是真实契约，
+        `app/main.py` 的回调是先拿 store 再调方法，不分后端。
+        它当初漏实现，导致 `DB_BACKEND=mysql` 时回填静默失效。
+        """
+
+        def _run():
+            conn = self._backend.connect()
+            try:
+                with self._backend.transaction(conn):
+                    with conn.cursor() as cur:
+                        affected = cur.execute(
+                            "UPDATE tickets SET session_id = %s, context_summary = %s, "
+                            "updated_at = %s WHERE id = %s",
+                            (session_id, context_summary, _now_iso(), ticket_id),
+                        )
+                return affected > 0
+            finally:
+                self._backend.close(conn)
+
+        return bool(_with_retry(_run))
 
     def update_status(self, ticket_id: str, status: str) -> bool:
         if status not in STATUSES:

@@ -618,12 +618,11 @@ class AgentLoop:
                     # 工单号就会默默丢失（回答里没有单号，但没人报错）。
                     if result.ok and spec is not None and spec.result_kind == "ticket":
                         ticket_id = self._extract_ticket_id(result.content)
-                        # 建单成功后把 session_id 回填给工单（上下文快照）。
-                        # 异步执行：摘要要调一次 LLM，同步做会把建单路径
-                        # （本就 8.5s）再拖 2-3 秒；而摘要是辅助信息，
-                        # 晚几秒生成不影响工单本身可用。
-                        if ticket_id:
-                            self._spawn_ticket_context(ticket_id, session_id)
+                        # 只记录 ticket_id，**回填不在这里触发**。
+                        # 为什么：本轮的 user/assistant 要等 finally 里 _remember
+                        # 才落盘，此刻读 memory 还是「上一轮为止」的历史 ——
+                        # 首轮建单会直接读到空列表，context_summary 恒为空。
+                        # 这个缺陷由 CodeReview 在 2026-12-10 指出并实测证实。
 
                 if halted:
                     break
@@ -723,6 +722,17 @@ class AgentLoop:
                     # RuntimeError("Event loop is closed")。
                     # 记忆写不进去比整个请求崩掉好。
                     pass
+
+            # 建单后的上下文回填，必须放在 _remember 之后。
+            #
+            # 顺序很重要：本轮的 user/assistant 是在上面才写进 memory 的。
+            # 如果按最初实现放在工具返回处触发，后台任务会先于这一步读 memory，
+            # 拿到的永远是上一轮为止的历史 —— 首轮建单直接是空列表。
+            #
+            # 仍然是 fire-and-forget：这里只 create_task，不 await，
+            # 所以不会把摘要那 2-3 秒加到请求延迟上。
+            if ticket_id and session_id:
+                self._spawn_ticket_context(ticket_id, session_id)
 
             citations = citation_registry.referenced_by(answer)
             result = AgentResult(
@@ -919,8 +929,15 @@ class AgentLoop:
         if self._on_ticket_created is None or not session_id:
             return
         try:
+            # 加超时：LLM 客户端默认 120s 超时 + 2 次重试，最坏情况一个
+            # 摘要任务能挂 6 分钟。那期间它会一直占着 _bg_tasks 的引用，
+            # 还会和主链路抢同一个 API key 的并发额度。
+            # 摘要只是辅助信息，20 秒拿不到就放弃。
             task = asyncio.create_task(
-                self._on_ticket_created(ticket_id, session_id)
+                asyncio.wait_for(
+                    self._on_ticket_created(ticket_id, session_id),
+                    timeout=20.0,
+                )
             )
         except RuntimeError:
             return
@@ -928,15 +945,39 @@ class AgentLoop:
         task.add_done_callback(self._on_bg_task_done)
 
     def _on_bg_task_done(self, task: asyncio.Task) -> None:
-        """后台任务收尾：移除强引用 + 消费异常。
+        """后台任务收尾：移除强引用 + 消费异常 + 留痕。
 
         为什么必须调 task.exception()：不取的话，task 被回收时
         asyncio 会打「Task exception was never retrieved」警告，
         把日志弄脏；而回调本来就不该向主流程抛东西。
+
+        为什么要把异常打出来：回填失败原本是完全静默的，
+        结果就是「功能没生效但测试全绿」。留一行日志是最低限度的可观测性。
         """
         self._bg_tasks.discard(task)
-        if not task.cancelled():
-            task.exception()
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            print(f"[WARN] 建单后回填失败: {type(exc).__name__}: {exc}")
+
+    async def aclose(self, timeout: float = 5.0) -> None:
+        """等待后台回填任务结束。必须在关闭 llm 之前调用。
+
+        为什么需要：摘要要调 LLM，而 lifespan 退出时会 `await llm.aclose()`。
+        不 drain 的话，正在 await 的 task 会撞上已关闭的 httpx client，
+        抛 `Cannot send a request, as the client has been closed`，
+        然后被吞掉 —— 数据静默丢失，日志里连痕迹都没有。
+
+        超时后强制取消，避免关停被一个卡住的任务拖住。
+        """
+        if not self._bg_tasks:
+            return
+        pending = list(self._bg_tasks)
+        await asyncio.wait(pending, timeout=timeout)
+        for task in pending:
+            if not task.done():
+                task.cancel()
 
     # ---------------------------------------------------------------- 内部
 

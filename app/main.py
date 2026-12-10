@@ -305,8 +305,12 @@ async def lifespan(app: FastAPI):
                 await asyncio.to_thread(
                     tickets.update_context, ticket_id, session_id, summary
                 )
-        except Exception:  # noqa: BLE001 - 辅助信息，不能影响主流程
-            pass
+        except Exception as exc:  # noqa: BLE001 - 辅助信息，不能影响主流程
+            # 必须留痕。完全静默的话，「功能没生效」和「功能正常但没数据」
+            # 在日志上长得一模一样 —— 这正是首轮建单回填失效能漏过
+            # 264 个测试的原因（CodeReview 2026-12-10）。
+            print(f"[WARN] 工单上下文回填失败 ticket={ticket_id}: "
+                  f"{type(exc).__name__}: {exc}")
     
     loop = AgentLoop(
         llm=llm,
@@ -339,6 +343,10 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    # 先等后台回填跑完，再关 llm。
+    # 顺序反了的话，正在 await 的摘要任务会撞上已关闭的 httpx client，
+    # 抛 “client has been closed” 然后被吞掉 —— 摘要静默丢失且无日志。
+    await loop.aclose(timeout=5.0)
     await llm.aclose()
     await vector_store.close()
     if limiter is not None:

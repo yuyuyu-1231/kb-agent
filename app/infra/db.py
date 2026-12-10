@@ -93,6 +93,7 @@ class SQLiteDialect:
                 priority    TEXT NOT NULL,
                 summary     TEXT NOT NULL DEFAULT '',
                 evidence    TEXT NOT NULL DEFAULT '',
+                context_summary TEXT NOT NULL DEFAULT '',
                 status      TEXT NOT NULL DEFAULT 'open',
                 created_at  TEXT NOT NULL,
                 updated_at  TEXT NOT NULL
@@ -157,6 +158,7 @@ class MySQLDialect:
                 priority    VARCHAR(8)   NOT NULL,
                 summary     TEXT         NOT NULL,
                 evidence    TEXT         NOT NULL,
+                context_summary TEXT     NOT NULL,
                 status      VARCHAR(16)  NOT NULL DEFAULT 'open',
                 created_at  VARCHAR(32)  NOT NULL,
                 updated_at  VARCHAR(32)  NOT NULL,

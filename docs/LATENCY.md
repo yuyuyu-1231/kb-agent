@@ -350,6 +350,44 @@ context_summary（回填）:
 **四类信息都在**：用户身份、诉求、已确认事实、未解决点。
 这正是客服接手时需要先看的东西。
 
+#### 修复记录（2026-12-10，CodeReview 之后）
+
+**上面那次实测是「两轮对话后建单」，它掩盖了一个致命缺陷。**
+
+**缺陷**：首轮建单时 `context_summary` 恒为空。
+
+**原因**：回调原本在 `create_ticket` 工具返回处就 `create_task`，
+而本轮的 user/assistant 要等 `finally` 里的 `_remember` 才落盘。
+后台任务先读 memory，拿到的是「上一轮为止」的历史；
+首轮建单时 `load()` 直接返回空列表，`if not history: return` 直接退出。
+而系统提示词要求「检索 2 次无果才建单」—— 这基本都发生在第一轮。
+
+**实测对照**：
+
+| | 输出 |
+|---|---|
+| 修复前 | `[backfill] memory.load 返回 0 条消息` → `context_summary 长度: 0` |
+| 修复后 | `[backfill] memory.load 返回 2 条消息` → `已写回 110 字` |
+
+**修法**：把触发点从工具返回处移到 `finally` 的 `_remember` 之后。
+`ticket_id` 本来就在那个作用域里，所以只是挪了几行。
+仍然不 await，所以建单延迟不变。
+
+**同批修的其他问题**（全部来自 CodeReview）：
+
+| # | 问题 | 修法 |
+|---|---|---|
+| 1 | `MySQLTicketStore` 没有 `update_context`，DDL 里也没这一列 | 补齐三处（DDL / create 参数 / update_context） |
+| 2 | `GET /tickets/{id}` 返回 `session_id` | 删掉该字段。工单号可枚举 + 全站共享口令 = 可越权拉取他人对话 |
+| 3 | lifespan 退出不 drain 后台任务，先 `llm.aclose()` | 新增 `AgentLoop.aclose()`，在关 llm **之前**调用 |
+| 4 | 摘要任务无超时，LLM 重试下最坏可挂 6 分钟 | `asyncio.wait_for(..., timeout=20)` |
+| 5 | `ALTER TABLE` 在多 worker 启动时撞 `duplicate column` | 捕获 `sqlite3.OperationalError` 并忽略；`ddl_tickets()` 同步补列 |
+| 6 | `except Exception: pass` 完全静默 | 改为打 `[WARN]`；`_on_bg_task_done` 也把异常打出来 |
+| 7 | 新测试只测「回调被触发」，没测首轮回填 | 新增 `test_ticket_callback_sees_current_turn`，断言回调读到 2 条历史 |
+
+**教训**：264 个测试全绿的情况下，第一个缺陷活着。原因是三条：
+验证只测了两轮场景、`except` 没有任何日志、测试只验证「回调被调」而不验证回调「看到了什么」。
+
 ### 6.3 测试与代价
 
 | 项 | 结果 |

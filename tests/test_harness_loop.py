@@ -401,6 +401,42 @@ async def test_ticket_callback_failure_does_not_break_run(
     assert result.answer == "已建单"
 
 
+async def test_ticket_callback_sees_current_turn(
+    tmp_path: Path, registry: ToolRegistry
+) -> None:
+    """首轮建单时，回调必须能看到本轮刚写入的对话。
+
+    这是被 CodeReview 抓到的缺陷（2026-12-10）：
+    回调原本在工具返回处就启动，而本轮 user/assistant 是在
+    finally 的 _remember 里才落盘，导致后台任务读到空历史 ——
+    首轮建单时 context_summary 恒为空，而且被 except 吞得毫无痕迹。
+
+    修法是把触发点移到 _remember 之后。这条测试直接盯
+    「回调读到的历史条数」：修好是 2（user + assistant），修坏是 0。
+    """
+    mem = SessionMemory(tmp_path / "s.db", keep_turns=10)
+    seen: list[int] = []
+
+    async def on_ticket(ticket_id: str, session_id: str) -> None:
+        seen.append(len(mem.load(session_id)))
+
+    llm = FakeLLM(
+        call("create_ticket", {"title": "年假咨询", "category": "其他", "priority": "P3"}),
+        text("已建单 T-001"),
+    )
+    loop = make_loop(
+        llm, registry,
+        memory=mem,
+        trace_dir=tmp_path / "traces",
+        on_ticket_created=on_ticket,
+    )
+
+    await loop.run("帮我查一下我的年假余额", session_id="s-first")
+    await asyncio.sleep(0.01)
+
+    assert seen == [2], "回调必须看到本轮写入的 user + assistant 两条"
+
+
 async def test_trace_written(tmp_path: Path, registry: ToolRegistry) -> None:
     llm = FakeLLM(
         call("search_knowledge", {"query": "年假"}),

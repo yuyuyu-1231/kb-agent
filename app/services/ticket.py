@@ -89,9 +89,18 @@ class TicketStore:
                 # 这里显式检查一次列是否存在，不存在就 ALTER。
                 cols = {row["name"] for row in conn.execute("PRAGMA table_info(tickets)")}
                 if "context_summary" not in cols:
-                    conn.execute(
-                        "ALTER TABLE tickets ADD COLUMN context_summary TEXT NOT NULL DEFAULT ''"
-                    )
+                    # 为什么要 try：PRAGMA 和 ALTER 之间没有互斥，
+                    # 而 Python sqlite3 的隐式事务只覆盖 DML，DDL 是 autocommit ——
+                    # `with conn:` 包不住这两步。多 worker 同时启动时，
+                    # 后到的进程会撞 "duplicate column name"，
+                    # 异常穿透到 lifespan 会让该 worker 直接起不来。
+                    try:
+                        conn.execute(
+                            "ALTER TABLE tickets ADD COLUMN context_summary TEXT NOT NULL DEFAULT ''"
+                        )
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column" not in str(exc).lower():
+                            raise
                 # 两个索引：按状态筛选（客服待办列表）、按时间排序（列表页）
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status)"

@@ -43,7 +43,15 @@ class TicketDetail(BaseModel):
     summary: str = ""
     evidence: str = ""
     context_summary: str = ""
-    session_id: str = ""
+    # 刻意不返回 session_id。
+    #
+    # 原因：工单号是 T-YYYYMMDD-NNNN 的连续序号，而全站只有一个共享口令，
+    # 「终端用户」和「客服」在鉴权上完全等价。一旦把 session_id 暴露出去，
+    # 任何人遍历工单号就能拿到 session_id，再去 /qa/session/{id} 拉走
+    # 别人的整段对话 —— 这等于把一个不可猜的能力凭证（12 位随机串）
+    # 降级成从可枚举工单号查得到的字段。
+    #
+    # 客服真正需要的是 context_summary，不是原始会话句柄。
     created_at: str = ""
     updated_at: str = ""
 
@@ -74,7 +82,6 @@ async def get_ticket(
         summary=str(record.get("summary", "")),
         evidence=str(record.get("evidence", "")),
         context_summary=str(record.get("context_summary", "")),
-        session_id=str(record.get("session_id", "")),
         created_at=str(record.get("created_at", "")),
         updated_at=str(record.get("updated_at", "")),
     )

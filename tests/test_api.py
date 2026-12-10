@@ -250,8 +250,11 @@ def test_get_ticket_detail_returns_context_summary(tmp_path: Path) -> None:
     assert resp.status_code == 200
     body = resp.json()
     assert body["context_summary"] == "用户问了年假，工龄 3 年。"
-    assert body["session_id"] == "sess-1"
     assert body["title"] == "年假咨询"
+    # session_id 不能出现在响应里：
+    # 工单号是可枚举的，一旦回传 session_id，任何人都能
+    # 拿它去 /qa/session/{id} 拉走别人的整段对话。
+    assert "session_id" not in body
 
 
 def test_get_ticket_detail_404_when_missing(tmp_path: Path) -> None:
