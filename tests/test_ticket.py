@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from pathlib import Path
 
 import pytest
@@ -265,3 +266,63 @@ async def test_check_ticket_status_not_found(registry: ToolRegistry) -> None:
     payload = json.loads(result.content)
     assert payload["found"] is False
     assert "未找到" in payload["message"]
+
+
+# --------------------------------------------------------------------------- #
+# context_summary：老库迁移 + 建单后回填
+# --------------------------------------------------------------------------- #
+
+def test_old_db_gets_context_summary_column(tmp_path: Path) -> None:
+    """老库（建表时没有 context_summary 列）打开后要自动补列。
+
+    data/kb.db 和 data/eval_tickets.db 都是早期版本建的，
+    而 CREATE TABLE IF NOT EXISTS 不会给已存在的表加列 ——
+    不迁移的话，之后所有 INSERT 都会因为列不存在直接报错。
+    """
+    db = tmp_path / "old.db"
+    conn = sqlite3.connect(db)
+    conn.execute(
+        """
+        CREATE TABLE tickets (
+            id TEXT PRIMARY KEY,
+            session_id TEXT NOT NULL DEFAULT '',
+            title TEXT NOT NULL,
+            category TEXT NOT NULL,
+            priority TEXT NOT NULL,
+            summary TEXT NOT NULL DEFAULT '',
+            evidence TEXT NOT NULL DEFAULT '',
+            status TEXT NOT NULL DEFAULT 'open',
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        )
+        """
+    )
+    conn.commit()
+    conn.close()
+
+    store = TicketStore(db)                 # 构造里触发 _init_schema → ALTER TABLE
+    rec = store.create(title="迁移测试", category="其他", priority="P3")
+
+    assert rec["context_summary"] == ""
+    got = store.get(rec["id"])
+    assert got is not None
+    assert got["context_summary"] == ""
+
+
+def test_update_context_writes_session_and_summary(tmp_path: Path) -> None:
+    store = TicketStore(tmp_path / "t.db")
+    rec = store.create(title="测试", category="其他", priority="P3")
+    assert rec["session_id"] == ""
+
+    ok = store.update_context(rec["id"], "sess-1", "用户问了年假，已确认工龄 3 年。")
+
+    assert ok is True
+    got = store.get(rec["id"])
+    assert got is not None
+    assert got["session_id"] == "sess-1"
+    assert got["context_summary"] == "用户问了年假，已确认工龄 3 年。"
+
+
+def test_update_context_unknown_ticket_returns_false(tmp_path: Path) -> None:
+    store = TicketStore(tmp_path / "t.db")
+    assert store.update_context("T-99999999-9999", "s", "x") is False

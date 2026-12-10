@@ -77,12 +77,21 @@ class TicketStore:
                         priority    TEXT NOT NULL,
                         summary     TEXT NOT NULL DEFAULT '',
                         evidence    TEXT NOT NULL DEFAULT '',
+                        context_summary TEXT NOT NULL DEFAULT '',
                         status      TEXT NOT NULL DEFAULT 'open',
                         created_at  TEXT NOT NULL,
                         updated_at  TEXT NOT NULL
                     )
                     """
                 )
+                # 老库迁移：CREATE TABLE IF NOT EXISTS 不会给已存在的表加列，
+                # 而 data/kb.db、data/eval_tickets.db 都是早期版本建的。
+                # 这里显式检查一次列是否存在，不存在就 ALTER。
+                cols = {row["name"] for row in conn.execute("PRAGMA table_info(tickets)")}
+                if "context_summary" not in cols:
+                    conn.execute(
+                        "ALTER TABLE tickets ADD COLUMN context_summary TEXT NOT NULL DEFAULT ''"
+                    )
                 # 两个索引：按状态筛选（客服待办列表）、按时间排序（列表页）
                 conn.execute(
                     "CREATE INDEX IF NOT EXISTS idx_tickets_status ON tickets(status)"
@@ -124,6 +133,7 @@ class TicketStore:
         summary: str = "",
         evidence: str = "",
         session_id: str = "",
+        context_summary: str = "",
     ) -> dict[str, Any]:
         """创建工单，返回创建后的完整记录。
 
@@ -148,17 +158,40 @@ class TicketStore:
                     """
                     INSERT INTO tickets
                         (id, session_id, title, category, priority,
-                         summary, evidence, status, created_at, updated_at)
-                    VALUES (?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
+                         summary, evidence, context_summary, status, created_at, updated_at)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'open', ?, ?)
                     """,
                     (ticket_id, session_id, title.strip(), category, priority,
-                     summary, evidence, now, now),
+                     summary, evidence, context_summary, now, now),
                 )
         finally:
             conn.close()
 
         created = self.get(ticket_id)
         return created or {}
+
+    def update_context(self, ticket_id: str, session_id: str, context_summary: str) -> bool:
+        """建单后补写会话上下文快照。返回是否命中记录。
+
+        为什么不放在 create 里一次写入：
+        建单发生在工具层，那一刻拿不到 session_id（工具签名里没有这个参数，
+        模型也不知道），也拿不到会话历史。所以要等 loop 层收尾时回填。
+
+        回填失败（进程退出 / 摘要 LLM 超时）时工单仍然可用，
+        只是少了上下文 —— 这是有意设计的降级：摘要只是辅助信息，
+        不应该成为工单能否创建的前置条件。
+        """
+        conn = self._connect()
+        try:
+            with conn:
+                cursor = conn.execute(
+                    "UPDATE tickets SET session_id = ?, context_summary = ?, "
+                    "updated_at = ? WHERE id = ?",
+                    (session_id, context_summary, _now_iso(), ticket_id),
+                )
+            return cursor.rowcount > 0
+        finally:
+            conn.close()
 
     def update_status(self, ticket_id: str, status: str) -> bool:
         """更新工单状态。返回是否命中记录。

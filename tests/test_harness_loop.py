@@ -6,6 +6,7 @@ LLMClient 协议（而不是 openai SDK）的价值——内核完全脱网可�
 
 from __future__ import annotations
 
+import asyncio
 import json
 from pathlib import Path
 
@@ -321,6 +322,84 @@ async def test_tool_pairing_stays_valid(registry: ToolRegistry) -> None:
 # --------------------------------------------------------------------------- #
 # Trace
 # --------------------------------------------------------------------------- #
+
+async def test_ticket_callback_fired_with_ids(
+    tmp_path: Path, registry: ToolRegistry
+) -> None:
+    """建单成功后要触发 on_ticket_created，并把两个 id 交出去。
+
+    为什么需要这个回调：create_ticket 的工具签名里没有 session_id
+    （模型也不知道它），建单那一刻拿不到会话身份，
+    工单就只能是一张「匿名单」。
+    """
+    seen: list[tuple[str, str]] = []
+
+    async def on_ticket(ticket_id: str, session_id: str) -> None:
+        seen.append((ticket_id, session_id))
+
+    llm = FakeLLM(
+        call("create_ticket", {"title": "年假咨询", "category": "其他", "priority": "P3"}),
+        text("已建单 T-001"),
+    )
+    loop = make_loop(
+        llm, registry,
+        trace_dir=tmp_path / "traces",
+        on_ticket_created=on_ticket,
+    )
+
+    result = await loop.run("年假怎么算", session_id="sess-ticket")
+
+    # 回调是 create_task 起的后台任务，让出一次事件循环给它跑完
+    await asyncio.sleep(0.01)
+
+    assert result.ticket_id == "T-001"
+    assert seen == [("T-001", "sess-ticket")]
+
+
+async def test_ticket_callback_skipped_without_session(
+    registry: ToolRegistry,
+) -> None:
+    """没有 session_id 时不触发回调 —— 没有会话就取不到历史。"""
+    seen: list[tuple[str, str]] = []
+
+    async def on_ticket(ticket_id: str, session_id: str) -> None:
+        seen.append((ticket_id, session_id))
+
+    llm = FakeLLM(
+        call("create_ticket", {"title": "x", "category": "其他", "priority": "P3"}),
+        text("ok"),
+    )
+    loop = make_loop(llm, registry, on_ticket_created=on_ticket)
+
+    await loop.run("问题")                  # 不传 session_id
+    await asyncio.sleep(0.01)
+
+    assert seen == []
+
+
+async def test_ticket_callback_failure_does_not_break_run(
+    tmp_path: Path, registry: ToolRegistry
+) -> None:
+    """回调内部抛异常不能影响本轮结果 —— 它只是辅助信息。"""
+    async def boom(ticket_id: str, session_id: str) -> None:
+        raise RuntimeError("摘要服务挂了")
+
+    llm = FakeLLM(
+        call("create_ticket", {"title": "x", "category": "其他", "priority": "P3"}),
+        text("已建单"),
+    )
+    loop = make_loop(
+        llm, registry,
+        trace_dir=tmp_path / "traces",
+        on_ticket_created=boom,
+    )
+
+    result = await loop.run("问题", session_id="s1")
+    await asyncio.sleep(0.01)
+
+    assert result.ticket_id == "T-001"
+    assert result.answer == "已建单"
+
 
 async def test_trace_written(tmp_path: Path, registry: ToolRegistry) -> None:
     llm = FakeLLM(

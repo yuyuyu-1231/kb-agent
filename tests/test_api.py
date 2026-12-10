@@ -226,3 +226,38 @@ def test_session_history_strips_extra_fields(tmp_path: Path) -> None:
     body = client.get("/qa/session/s1").json()
 
     assert body["messages"] == [{"role": "user", "content": "你好"}]
+
+
+# --------------------------------------------------------------------------- #
+# /tickets/{id} —— 客服接手时看上下文
+# --------------------------------------------------------------------------- #
+
+def test_get_ticket_detail_returns_context_summary(tmp_path: Path) -> None:
+    """客服查工单时能看到上下文快照。
+
+    context_summary 由 loop 在建单后异步回填；
+    这个接口是唯一能把它读出来的地方 —— 没它的话，写了等于没写。
+    """
+    from app.services.ticket import TicketStore
+
+    store = TicketStore(tmp_path / "t.db")
+    rec = store.create(title="年假咨询", category="其他", priority="P3")
+    store.update_context(rec["id"], "sess-1", "用户问了年假，工龄 3 年。")
+
+    client = _client(tickets=store)
+    resp = client.get(f"/tickets/{rec['id']}")
+
+    assert resp.status_code == 200
+    body = resp.json()
+    assert body["context_summary"] == "用户问了年假，工龄 3 年。"
+    assert body["session_id"] == "sess-1"
+    assert body["title"] == "年假咨询"
+
+
+def test_get_ticket_detail_404_when_missing(tmp_path: Path) -> None:
+    from app.services.ticket import TicketStore
+
+    client = _client(tickets=TicketStore(tmp_path / "t.db"))
+    resp = client.get("/tickets/T-99999999-9999")
+
+    assert resp.status_code == 404

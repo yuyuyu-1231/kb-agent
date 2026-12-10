@@ -354,6 +354,7 @@ class AgentLoop:
         tool_result_max_chars: int = 2000,
         repeat_threshold: int = 2,
         tracer_factory: Callable[[], Tracer] | None = None,
+        on_ticket_created: Callable[[str, str], Awaitable[None]] | None = None,
     ) -> None:
         self.llm = llm
         self.registry = registry
@@ -369,6 +370,16 @@ class AgentLoop:
         self.token_budget = token_budget
         self.repeat_threshold = repeat_threshold
         self._tracer_factory = tracer_factory
+        # 建单后的回调：(ticket_id, session_id) -> None。
+        # 为什么放在内核层而不是工具层：工具签名里没有 session_id
+        # （模型也不知道它），而回填上下文必须要它。
+        # 让 loop 在建单成功后把两个 id 一起交出去，是唯一干净的位置。
+        self._on_ticket_created = on_ticket_created
+        # 后台 task 的强引用集合。
+        # asyncio 对 task 是弱引用，只写 create_task(...) 不保存返回值的话，
+        # task 可能在中途被 GC 回收，回调就永远不会执行完。
+        # 这个集合不影响并发安全（只是引用容器，不存业务数据）。
+        self._bg_tasks: set[asyncio.Task] = set()
 
     # ---------------------------------------------------------------- 对外
 
@@ -607,6 +618,12 @@ class AgentLoop:
                     # 工单号就会默默丢失（回答里没有单号，但没人报错）。
                     if result.ok and spec is not None and spec.result_kind == "ticket":
                         ticket_id = self._extract_ticket_id(result.content)
+                        # 建单成功后把 session_id 回填给工单（上下文快照）。
+                        # 异步执行：摘要要调一次 LLM，同步做会把建单路径
+                        # （本就 8.5s）再拖 2-3 秒；而摘要是辅助信息，
+                        # 晚几秒生成不影响工单本身可用。
+                        if ticket_id:
+                            self._spawn_ticket_context(ticket_id, session_id)
 
                 if halted:
                     break
@@ -891,6 +908,35 @@ class AgentLoop:
             tid = data.get("ticket_id") or data.get("id")
             return str(tid) if tid else None
         return None
+
+    def _spawn_ticket_context(self, ticket_id: str, session_id: str) -> None:
+        """建单后触发上下文回填。没有回调、没有 session 时直接返回。
+
+        吞掉异常的理由：这是辅助信息，不能因为摘要失败让建单失败。
+        事件循环已关闭时 create_task 会抛 RuntimeError（测试收尾阶段常见），
+        那种情况直接放弃回填就行。
+        """
+        if self._on_ticket_created is None or not session_id:
+            return
+        try:
+            task = asyncio.create_task(
+                self._on_ticket_created(ticket_id, session_id)
+            )
+        except RuntimeError:
+            return
+        self._bg_tasks.add(task)
+        task.add_done_callback(self._on_bg_task_done)
+
+    def _on_bg_task_done(self, task: asyncio.Task) -> None:
+        """后台任务收尾：移除强引用 + 消费异常。
+
+        为什么必须调 task.exception()：不取的话，task 被回收时
+        asyncio 会打「Task exception was never retrieved」警告，
+        把日志弄脏；而回调本来就不该向主流程抛东西。
+        """
+        self._bg_tasks.discard(task)
+        if not task.cancelled():
+            task.exception()
 
     # ---------------------------------------------------------------- 内部
 

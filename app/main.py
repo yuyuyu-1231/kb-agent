@@ -39,6 +39,9 @@ from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 
 from app.api import documents, health, qa
+# 用别名：lifespan 里有个局部变量也叫 tickets（工单存储实例），
+# 同名会让「tickets.router 还是个 store」这种误读发生。
+from app.api import tickets as tickets_api
 from app.api.auth import AccessControl
 from app.core.config import PROJECT_ROOT, get_settings
 from app.infra.db_stores import build_memory, build_ticket_store, init_backend
@@ -52,6 +55,7 @@ from app.services.rerank import Reranker
 from app.tools.knowledge import register_knowledge_tools
 from app.tools.misc import register_misc_tools
 from app.tools.ticket import register_ticket_tools
+from harness.context import split_into_turns
 from harness.loop import AgentLoop
 from harness.tools import ToolRegistry
 
@@ -251,6 +255,59 @@ async def lifespan(app: FastAPI):
             )
 
     llm = OpenAILLMClient.from_settings(settings)
+    
+    # ---- 建单后的上下文回填 ----
+    #
+    # 工单在工具层创建，那一刻拿不到 session_id（工具签名里没有这个参数，
+    # 模型也不知道），更拿不到会话历史。所以由 loop 在建单成功后
+    # 把两个 id 一起交出来，在这里回填一份「客服能直接看的前情提要」。
+    #
+    # 为什么异步：摘要要调一次 LLM，同步做会把建单路径（本就 8.5s）
+    # 再拖 2-3 秒。摘要是辅助信息，晚几秒生成不影响工单可用性。
+    #
+    # 为什么失败静默：上下文快照只是让客服少问几句，
+    # 它失败既不该阻止工单创建，也不该让用户看到错误。
+    async def _backfill_ticket_context(ticket_id: str, session_id: str) -> None:
+        try:
+            history = await asyncio.to_thread(memory.load, session_id)
+            if not history:
+                return
+    
+            # 只取最近 6 轮，每条截断 200 字：
+            # 摘要调用本身也要控长度，否则为了省一次追问多烧几千 token。
+            turns = split_into_turns(history)[-6:]
+            lines: list[str] = []
+            for turn in turns:
+                for msg in turn:
+                    role = msg.get("role")
+                    text = str(msg.get("content") or "").strip()
+                    if role in ("user", "assistant") and text:
+                        lines.append(f"{role}: {text[:200]}")
+            if not lines:
+                return
+    
+            resp = await llm.chat([
+                {
+                    "role": "user",
+                    "content": (
+                        "把下面的客服对话压成 3-5 行，只保留四类信息：\n"
+                        "1) 用户是谁（如果提到）\n"
+                        "2) 用户想解决什么\n"
+                        "3) 已经确认的事实\n"
+                        "4) 还没解决的点\n"
+                        "不要评价，不要加建议，不要复述制度原文。\n\n"
+                        + "\n".join(lines)
+                    ),
+                }
+            ])
+            summary = (resp.content or "").strip()
+            if summary:
+                await asyncio.to_thread(
+                    tickets.update_context, ticket_id, session_id, summary
+                )
+        except Exception:  # noqa: BLE001 - 辅助信息，不能影响主流程
+            pass
+    
     loop = AgentLoop(
         llm=llm,
         registry=registry,
@@ -262,6 +319,7 @@ async def lifespan(app: FastAPI):
         # 以前这个配置只存在于 .env，没真正接进 ContextManager（默认值恰好相同，
         # 所以改 .env 不生效也看不出来）。写内核文档时发现并接上。
         tool_result_max_chars=settings.tool_result_max_chars,
+        on_ticket_created=_backfill_ticket_context,
     )
 
     app.state.settings = settings
@@ -368,6 +426,7 @@ def create_app(
     app.include_router(health.router)
     app.include_router(documents.router)
     app.include_router(qa.router)
+    app.include_router(tickets_api.router)
 
     # 静态资源：前端是单文件 HTML，零构建。
     # mount 必须在路由之后：先匹配具体路由，剩下的才落到静态目录。
