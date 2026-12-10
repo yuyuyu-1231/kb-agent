@@ -119,6 +119,11 @@ class ItemResult:
     # L4
     latency_ms: int = 0
     tokens: int = 0
+    # 上下文峰值（裁前估算值）。和 tokens 是两个不同的量：
+    #   tokens   = 本次 run 的累计消耗（多轮 prompt 会把前文重复计入）
+    #   max_ctx  = 单轮最长上下文的估算值（回答「模型一次面对多长」）
+    # 只有后者能回答「这题是不是跑在退化区间里」。
+    max_context_tokens: int = 0
     # 耗时拆分：latency_ms ≈ llm_ms + tool_ms + 其他（裁剪/守护/序列化）。
     # TTFT 是首字时间，用来区分「模型卡住」和「输出太长」——
     # 两者在总耗时上长得一模一样，优化方向却完全不同。
@@ -170,6 +175,7 @@ class ItemResult:
             "tool_ms": self.tool_ms,
             "ttft_ms": self.ttft_ms,
             "tokens": self.tokens,
+            "max_context_tokens": self.max_context_tokens,
             "error": self.error,
         }
 
@@ -400,6 +406,9 @@ def aggregate(results: list[ItemResult]) -> dict[str, Any]:
     # ---- L4 系统 ----
     latencies = [r.latency_ms for r in results]
     tokens = [r.tokens for r in results]
+    # 上下文峰值：只统计有值的。error 在跑 Agent 之前就返回时它是 0，
+    # 把 0 算进分位会把 P50 拉低，变成「假性短上下文」。
+    ctx_values = [r.max_context_tokens for r in results if r.max_context_tokens > 0]
     total_tokens = sum(tokens)
     wasted_tokens = sum(r.tokens for r in results if r.stop_reason in WASTED_STOP_REASONS)
     wasted_ratio = wasted_tokens / total_tokens if total_tokens else 0.0
@@ -462,6 +471,12 @@ def aggregate(results: list[ItemResult]) -> dict[str, Any]:
         "L4_ttft_p95_ms": round(_percentile(ttft_values, 0.95), 1),
         "L4_avg_tokens": round(total_tokens / total, 1),
         "L4_total_tokens": total_tokens,
+        # 上下文峰值。P50 回答「典型一题多长」，max 回答「最长一题多长」——
+        # 后者才是判断「有没有碰到退化区间」的依据。
+        "L4_context_p50": round(_percentile(ctx_values, 0.50), 0),
+        "L4_context_p95": round(_percentile(ctx_values, 0.95), 0),
+        "L4_context_max": max(ctx_values) if ctx_values else 0,
+        "L4_context_samples": len(ctx_values),
         "L4_wasted_tokens": wasted_tokens,
         "L4_wasted_cost_ratio": round(wasted_ratio, 4),
         "L4_cost_by_stop_reason": cost_by_reason,
@@ -473,6 +488,7 @@ def _aggregate_groups(groups: dict[str, list[ItemResult]]) -> dict[str, dict[str
     out: dict[str, dict[str, Any]] = {}
     for key, group in groups.items():
         answerable = [r for r in group if r.answerable != "none"]
+        ctx_vals = [r.max_context_tokens for r in group if r.max_context_tokens > 0]
         out[key] = {
             "count": len(group),
             "recall_at_5": round(
@@ -493,6 +509,10 @@ def _aggregate_groups(groups: dict[str, list[ItemResult]]) -> dict[str, dict[str
             "avg_tool_ms": round(sum(r.tool_ms for r in group) / len(group), 1),
             "avg_tokens": round(sum(r.tokens for r in group) / len(group), 0),
             "hallucination_count": sum(1 for r in group if r.hallucinated),
+            # 分题型看上下文峰值：这是判断「哪类题把上下文撑长」的唯一依据。
+            "context_p50": round(_percentile(ctx_vals, 0.50), 0) if ctx_vals else None,
+            "context_p95": round(_percentile(ctx_vals, 0.95), 0) if ctx_vals else None,
+            "context_max": max(ctx_vals) if ctx_vals else None,
         }
     return out
 

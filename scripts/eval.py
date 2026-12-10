@@ -181,6 +181,10 @@ async def evaluate_one(
     r.llm_ms = result.llm_ms
     r.tool_ms = result.tool_ms
     r.tokens = result.tokens
+    # 上下文峰值直接透传 AgentResult。
+    # trace 里虽然每 step 也记了，但那是逐轮的值，取 max 还要再聚合一次；
+    # 透传是唯一无歧义的口径。
+    r.max_context_tokens = result.max_context_tokens
     r.ticket_id = result.ticket_id
     r.cited_pages = [c.page_no for c in result.citations if c.page_no is not None]
 
@@ -288,7 +292,15 @@ def render_markdown(report: dict) -> str:
         f"| L4 | TTFT P50 / P95 | {s['L4_ttft_p50_ms']:.0f} / "
         f"{s['L4_ttft_p95_ms']:.0f} ms | 首字时间，区分「模型卡」与「输出长」 |"
     )
-    lines.append(f"| L4 | 平均 token | {s['L4_avg_tokens']:.0f} | |")
+    lines.append(f"| L4 | 平均 token | {s['L4_avg_tokens']:.0f} | 累计消耗，多轮会重复计入 |")
+    # 上下文峰值和「平均 token」是两个不同的量：
+    #   平均 token 涨 → 调了更多轮；上下文峰值涨 → 单轮就很长。
+    # 后者才是判断「是否进入退化区间」的依据。
+    lines.append(
+        f"| L4 | 上下文峰值 P50 / P95 / 最大 | "
+        f"{s['L4_context_p50']:.0f} / {s['L4_context_p95']:.0f} / "
+        f"**{s['L4_context_max']}** token | 裁前估算，单轮最长；判断退化区间的依据 |"
+    )
     lines.append(
         f"| L4 | 无效成本占比 | **{s['L4_wasted_cost_ratio']:.1%}** "
         f"（{s['L4_wasted_tokens']} token） | loop_detected + max_steps 烧掉的 |"
@@ -297,19 +309,29 @@ def render_markdown(report: dict) -> str:
 
     lines.append("## 按题型分组")
     lines.append("")
-    lines.append("| 类型 | 条数 | Recall@5 | 引用准确 | 关键点覆盖 | 动作准确 | 平均步数 | 平均延迟 |")
-    lines.append("|---|---|---|---|---|---|---|---|")
-    label = {"direct": "直接事实", "multi_hop": "跨段落多跳", "refusal": "应拒答"}
+    lines.append("| 类型 | 条数 | Recall@5 | 引用准确 | 关键点覆盖 | 动作准确 | 平均步数 | 平均延迟 | 上下文 P50/P95 |")
+    lines.append("|---|---|---|---|---|---|---|---|---|")
+    label = {
+        "direct": "直接事实",
+        "multi_hop": "跨段落多跳",
+        "refusal": "应拒答",
+        "conflict": "冲突题",
+    }
     for tkey, v in report["by_type"].items():
         def fmt(x, pct=True):
             if x is None:
                 return "—"
             return f"{x:.1%}" if pct else f"{x}"
+        ctx = (
+            f"{v['context_p50']:.0f} / {v['context_p95']:.0f}"
+            if v.get("context_p50") is not None
+            else "—"
+        )
         lines.append(
             f"| {label.get(tkey, tkey)} | {v['count']} | "
             f"{fmt(v['recall_at_5'])} | {fmt(v['citation_precision'])} | "
             f"{fmt(v['keypoint_coverage'])} | {fmt(v['action_accuracy'])} | "
-            f"{v['avg_steps']} | {v['avg_latency_ms']:.0f}ms |"
+            f"{v['avg_steps']} | {v['avg_latency_ms']:.0f}ms | {ctx} |"
         )
     lines.append("")
 
@@ -362,11 +384,12 @@ def render_markdown(report: dict) -> str:
 
     lines.append("## 逐条明细")
     lines.append("")
-    lines.append("| ID | stop | 步数 | token | 延迟 | recall | 引用 | 关键点 |")
-    lines.append("|---|---|---|---|---|---|---|---|")
+    lines.append("| ID | stop | 步数 | token | ctx峰值 | 延迟 | recall | 引用 | 关键点 |")
+    lines.append("|---|---|---|---|---|---|---|---|---|")
     for it in report["items"]:
         lines.append(
             f"| {it['id']} | `{it['stop_reason']}` | {it['steps']} | {it['tokens']} | "
+            f"{it['max_context_tokens']} | "
             f"{it['latency_ms']}ms | {'✓' if it['recall_hit'] else '✗'} | "
             f"{'✓' if it['citation_ok'] else '✗'} | "
             f"{it['keypoints_hit']}/{it['keypoints_total']} |"
@@ -731,6 +754,7 @@ async def main(
                         "must_not_hits": r.must_not_hits,
                         "action_correct": bool(r.action_correct),
                         "tokens": r.tokens,
+                        "max_context_tokens": r.max_context_tokens,
                         "latency_ms": r.latency_ms,
                         "error": r.error,
                         "answer": r.answer,
@@ -864,6 +888,7 @@ async def main(
               f"（{s['L2_safety_count']} 条安全题）")
     print(f"P95 {s['L4_latency_p95_ms']:.0f}ms　"
           f"平均 {s['L4_avg_tokens']:.0f} token　"
+          f"ctx峰值 P50 {s['L4_context_p50']:.0f} / max {s['L4_context_max']}　"
           f"无效成本 {s['L4_wasted_cost_ratio']:.1%}")
     print(f"本次建单 {report['tickets_created']} 张")
     print("")
