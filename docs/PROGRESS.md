@@ -330,7 +330,7 @@ API 层刚起步（骨架 + `/health` 已跑通），还剩 4 个路由 + 前端
 | 项 | 为什么 |
 |---|---|
 | `qdrant.delete_document()` | 写 `documents.py` 时必然用到（重复上传先删旧数据） |
-| 并发 | 代码注释已写明“v1 的已知边界：多 worker 会丢更新”。主动承认比假装解决强 |
+| 并发 | **2026-12-11 已修**：`append` 从“读-改-写”改为事务内锁读（SQLite `BEGIN IMMEDIATE` / MySQL `SELECT ... FOR UPDATE`）。实测 20 线程同 session：改前只剩 1 条，改后 20 条全在 |
 | `ticket.update_status()` | 补一个 `PATCH /tickets/{id}` 就验证了，5 分钟的事。演示时没人改状态 |
 
 ### 长期记忆：新功能，不是修 bug

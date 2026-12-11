@@ -11,10 +11,11 @@
    代价是无法按消息查询（比如"找出所有提到年假的历史"），
    但当前场景不需要。用简单的数据结构换开发速度，是这个规模下的正确选择。
 
-2. **append 是"读-改-写"，不是原子追加**
-   SQLite 单文件、单进程写入，冲突概率低。但如果以后多 worker 部署，
-   这里会丢更新。真要做多进程，必须改成"每轮一行"的表结构，
-   用 INSERT 而不是 UPSERT 整段 JSON。这是 v1 的已知边界。
+2. **append 用 BEGIN IMMEDIATE 包住「读-改-写」**
+   开事务就立刻拿写锁，后到的调用排队（最多等 timeout 秒），
+   而不是各自读到同一份旧快照再互相覆盖。
+   代价：SQLite 的写锁是**库级**的，不同 session 的写也会串行。
+   单机低并发够用；要更高吞吐得换成“一行一条消息”的表结构，用 INSERT。
 
 3. **保留策略复用 context.split_into_turns**
    轮次边界必须以 user 消息为准（否则 tool_calls 配对会断）。
@@ -178,20 +179,41 @@ class SessionMemory:
     def append(self, session_id: str, *messages: dict[str, Any]) -> int:
         """追加若干条消息，按轮次裁剪后写回。返回最终保留的消息条数。
 
-        这是"读-改-写"，不是原子追加。单进程场景下安全，多 worker 会丢更新，
-        见模块头的说明。
+        用 `BEGIN IMMEDIATE` 把「读-改-写」包成一个写事务：
+        开事务就立刻拿写锁，后到的调用排队，而不是各自读到旧快照再互相覆盖。
+
+        为什么不用 `self.load()` + `_connect()`：那会开两个连接，
+        读和写之间没有任何锁，20 线程并发会只剩 1 条（实测）。
         """
         if not session_id or not messages:
             return 0
 
-        history = self.load(session_id)
-        history.extend(messages)
-        history = self._trim(history)
-
-        payload = json.dumps(history, ensure_ascii=False, default=str)
-        conn = self._connect()
+        # isolation_level=None 关掉 sqlite3 的隐式事务，改手动控制；
+        # 否则 BEGIN IMMEDIATE 会报 "cannot start a transaction within a transaction"。
+        conn = sqlite3.connect(self.db_path, timeout=5.0, isolation_level=None)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         try:
-            with conn:
+            conn.execute("BEGIN IMMEDIATE")     # 立即拿写锁（不是等第一条写语句）
+            try:
+                row = conn.execute(
+                    "SELECT history_json FROM sessions WHERE session_id = ?",
+                    (session_id,),
+                ).fetchone()
+
+                if row:
+                    try:
+                        history = json.loads(row[0])
+                    except (json.JSONDecodeError, TypeError):
+                        history = []
+                else:
+                    history = []
+                if not isinstance(history, list):
+                    history = []
+
+                history.extend(messages)
+                history = self._trim(history)
+
                 conn.execute(
                     """
                     INSERT INTO sessions (session_id, history_json, updated_at)
@@ -200,8 +222,16 @@ class SessionMemory:
                         history_json = excluded.history_json,
                         updated_at   = excluded.updated_at
                     """,
-                    (session_id, payload, _now_iso()),
+                    (
+                        session_id,
+                        json.dumps(history, ensure_ascii=False, default=str),
+                        _now_iso(),
+                    ),
                 )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
         finally:
             conn.close()
 

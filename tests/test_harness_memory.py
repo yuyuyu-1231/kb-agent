@@ -192,3 +192,30 @@ def test_stats(mem: SessionMemory) -> None:
     stats = mem.stats()
     assert stats["sessions"] == 2
     assert stats["messages"] == 5          # 4 + 1
+
+
+# ---------------------------------------------------------------- 并发
+
+
+def test_concurrent_append_no_lost_update(tmp_path: Path) -> None:
+    """20 线程并发 append 同一个 session，一条都不能丢。
+
+    回归背景：改前 `append` 是 `self.load()` + 独立连接写，
+    读和写之间没有任何锁。实测 20 线程写完之后只剩 1 条，
+    而且**不抛异常**——静默丢数据，比报错严重得多。
+
+    改后用 `BEGIN IMMEDIATE` 把读-改-写包成一个写事务，
+    后到的调用排队拿锁，不再互相覆盖。
+    """
+    from concurrent.futures import ThreadPoolExecutor
+
+    n = 20
+    # keep_turns 设大：这里只测并发丢更新，不让滑窗裁剪干扰断言
+    mem = SessionMemory(tmp_path / "conc.db", keep_turns=1000)
+    mem.ensure("s1")
+
+    with ThreadPoolExecutor(max_workers=n) as pool:
+        list(pool.map(lambda i: mem.append("s1", user(f"m{i}")), range(n)))
+
+    contents = {m["content"] for m in mem.load("s1")}
+    assert contents == {f"m{i}" for i in range(n)}

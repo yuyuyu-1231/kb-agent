@@ -137,7 +137,7 @@ python -m uvicorn app.main:app --port 8000
 app/            Web 服务（API / 业务 / 适配）
 harness/        Agent 内核（零业务依赖）
 scripts/        开发与验证工具（评估、语料生成、并发/限流验证、分块追踪）
-tests/          pytest（239 个用例）
+tests/          pytest（271 个用例）
 data/           语料、SQLite、trace、评估报告（运行时生成）
 docs/           设计文档与开发记录
 ```

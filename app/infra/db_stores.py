@@ -192,30 +192,65 @@ class MySQLSessionMemory:
     # ---------------------------------------------------------------- 写
 
     def append(self, session_id: str, *messages: dict[str, Any]) -> int:
-        """追加消息。**写失败要抛**——静默丢历史比报错更糟。"""
+        """追加消息。**写失败要抛**——静默丢历史比报错更糟。
+
+        读和写必须在**同一个事务**里，并且用 `SELECT ... FOR UPDATE` 锁行——
+        否则两个 worker 会读到同一份旧快照再互相覆盖（丢更新）。
+
+        先 `INSERT IGNORE` 是为了保证行存在：`FOR UPDATE` 锁不到不存在的行，
+        首次并发写入两边都会读到空。
+        """
         if not session_id or not messages:
             return 0
 
-        history = self.load(session_id)
-        history.extend(messages)
-        history = self._trim(history)
-        payload = json.dumps(history, ensure_ascii=False, default=str)
         now = _now_iso()
+        result_len = 0
 
         def _run():
+            nonlocal result_len
             conn = self._backend.connect()
             try:
                 with self._backend.transaction(conn):
                     with conn.cursor() as cur:
+                        # 1) 保证行存在（否则 FOR UPDATE 锁不到不存在的行）
+                        #    用 INSERT IGNORE 而不是 upsert：已存在时不能清空历史
+                        cur.execute(
+                            "INSERT IGNORE INTO sessions (session_id, history_json, updated_at) "
+                            "VALUES (%s, %s, %s)",
+                            (session_id, "[]", now),
+                        )
+                        # 2) 行锁读
+                        cur.execute(
+                            "SELECT history_json FROM sessions "
+                            "WHERE session_id = %s FOR UPDATE",
+                            (session_id,),
+                        )
+                        row = cur.fetchone()
+
+                        history: list[dict[str, Any]] = []
+                        if row:
+                            try:
+                                data = json.loads(row["history_json"])
+                                if isinstance(data, list):
+                                    history = data
+                            except (json.JSONDecodeError, TypeError, KeyError):
+                                history = []
+
+                        history.extend(messages)
+                        history = self._trim(history)
+                        payload = json.dumps(history, ensure_ascii=False, default=str)
+
+                        # 3) 写回（事务提交时才释放行锁）
                         cur.execute(
                             self._backend.dialect.upsert_session_sql(),
                             (session_id, payload, now),
                         )
+                        result_len = len(history)
             finally:
                 self._backend.close(conn)
 
         _with_retry(_run)
-        return len(history)
+        return result_len
 
     def clear(self, session_id: str) -> None:
         if not session_id:
