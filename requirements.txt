@@ -22,6 +22,16 @@ qdrant-client
 fastembed
 pymupdf
 
+# ============================================================
+# 表格结构化（2026-12-11）
+# pymupdf 的 blocks 会把整张表压成一个块，单元格按阅读顺序竖排，
+# 行结构彻底丢失。表格必须交给能出二维数组的库：
+#   pdfplumber -> page.find_tables() -> [[cell, ...], ...] -> markdown
+# 纯 Python（pdfminer.six + pypdfium2），不引 torch / pandas，
+# 符合本文件顶部的安装硬约束。
+# ============================================================
+pdfplumber>=0.11,<1.0
+
 # MySQL 后端（DB_BACKEND=mysql 时才用到）。
 # 选 pymysql 而不是 mysqlclient：前者纯 Python，不需要编译器和 libmysqlclient，
 # 在 slim 镜像里能直接装。代价是比 C 扩展慢一些——对“单条 insert/select”
