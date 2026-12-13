@@ -1,4 +1,4 @@
-# MCP Server + Client：原理、追问链与业界对比
+# MCP Server + Client：原理、设计权衡与业界对比
 
 > 对应代码：
 > - 协议层：`harness/mcp.py`（零 SDK 依赖）
@@ -280,72 +280,7 @@ trace:  tool=mcp__hr__get_leave_balance  args={}  latency=2ms  tool_source=mcp:h
 
 ---
 
-## 5. 面试追问链与标准答法
-
-### Q1：MCP 和 function calling 是什么关系？
-不同层。function calling 是模型输出"要调工具"的格式；
-MCP 是工具怎么被发现、被调用、被复用的协议。
-两者叠加：host 把 `tools/list` 转成 function schema，模型出 `tool_calls` 后回落到 `call_tool`。
-
-### Q2：为什么选 stdio，不选 HTTP？
-本项目是本地单用户：stdio 零端口暴露、进程生命周期由宿主管理、不用鉴权。
-远程多租户要 Streamable HTTP（旧的 HTTP+SSE 已废弃），
-还要处理鉴权（OAuth 2.1）、会话隔离、并发。
-
-### Q3：工具名为什么不能带点号？
-OpenAI 的函数名只允许 `[A-Za-z0-9_-]{1,64}`。
-一个非法名字会让**整批 tools 参数** 400，整轮对话都发不出去。
-所以注册时就必须规范化，宁可启动时报错，也不要请求时被网关拒绝。
-
-### Q4：为什么远程工具不做本地参数校验？
-schema 在远端，本地没有函数签名；硬造一个 pydantic 模型只会和远端漂移。
-MCP server 的 SDK 会按 `inputSchema` 校验，本地只保证参数是 dict。
-
-### Q5：一个工具报错，为什么连接不断？
-工具执行错误走 `CallToolResult(isError=true)`，不是 JSON-RPC error。
-模型看到错误文本可以换参数/换工具，host 看到 isError 可以告警。
-协议通道本身不受影响 —— 实测错误之后再 `list_tools` 仍然正常。
-
-### Q6：server 挂了/超时怎么办？
-三层：内核 `asyncio.wait_for(spec.timeout)`；MCP 层 `read_timeout_seconds`；
-启动时 `initialize` 也有超时。
-超时/断连都收敛成 `ToolResult(ok=False)`，模型可以改走本地工具或转工单。
-
-### Q7：工具太多，上下文爆了怎么办？
-allowlist 只挂当前场景需要的工具；描述前缀 `[alias]` 帮模型区分来源。
-业界还在做工具分组、按需发现（`list_changed` 通知），
-但主流模型仍是每轮全量 tools，所以客户端必须自己控。
-
-### Q8：多个 server 工具撞名怎么办？
-暴露名带 alias 前缀（`mcp__hr__x` / `mcp__crm__x`），
-注册时检测冲突：撞了就跳过并告警，不静默覆盖 ——
-否则"模型调的是谁"不可预期。
-
-### Q9：为什么 HR 余额不放进知识库？
-时效（每天变）、权限（个人受限数据）、正确性（相似检索 ≠ 精确查询）。
-制度静态知识进向量库，个人实时数据走 MCP 工具，这是分界线。
-
-### Q10：工具输出可信吗？
-不可信。MCP server 返回的内容等同外部输入，是间接提示注入的入口。
-项目里已有 `docs/INDIRECT_INJECTION.md` 的防御，MCP 输出必须走同一套清洗与引用校验，
-不能因为"是我自己写的 server"就放行。
-
-### Q11：生命周期谁管？Windows 下子进程会残留吗？
-`AsyncExitStack` 管 session，SDK 用 Job Object 管子进程；
-父进程退出时一起回收。
-`aclose()` 故意空实现，避免"谁先关"的竞态。
-
-### Q12：没有 Claude Desktop / Cursor，怎么测？
-`scripts/mcp_smoke.py` 用 SDK 自带 client 起真子进程走完整 JSON-RPC，
-不需要装任何 GUI。这也是最接近真实 host 的测法。
-
-### Q13：生产还缺什么？
-远程传输与 OAuth、多租户隔离、断线重连、指标与审计、
-工具 schema 版本兼容性测试、server 白名单与签名校验。
-
----
-
-## 6. 与业界生产实践的对比
+## 5. 与业界生产实践的对比
 
 | 维度 | 本项目 | 业界做法 |
 |---|---|---|
@@ -379,22 +314,7 @@ allowlist 只挂当前场景需要的工具；描述前缀 `[alias]` 帮模型�
 
 ---
 
-## 7. 简历 bullet（可直接粘贴）
-
-> 接入 MCP：同一套 `ToolRegistry` 双形态暴露（function calling / MCP stdio），
-> 6 个工具可被 Cursor 直接调用；Client 侧挂载 HR 系统 `hr.get_leave_balance`，
-> 处理点号命名（→ `mcp__hr__get_leave_balance`）与白名单，
-> 真模型两轮查到「剩余 7 天」并落 trace（`tool_source=mcp:hr`）。
-
-一句话版（口头）：
-
-> 我没重写工具，只是把同一套工具定义翻译成 MCP 协议；
-> 服务端 6 个工具能被 Cursor 直接调，客户端能把 HR 系统挂进 ReAct 循环，
-> 真模型两轮查出年假余额，trace 里能看到是哪个 server 提供的。
-
----
-
-## 8. 下一步（如果继续演进）
+## 6. 下一步（如果继续演进）
 
 1. Streamable HTTP 传输 + `X-Access-Token`，把 MCP 挂到现有 FastAPI 上；
 2. 断线重连与健康检查（`/health` 报每个 server 的工具数）；

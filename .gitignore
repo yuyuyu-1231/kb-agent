@@ -32,3 +32,15 @@ app/static/online-resume.html
 
 # 外部下载的第三方制度文档（版权不明，不进仓库；脚本可复现分块）
 data/corpus_extra/*.pdf
+
+# ---- 面试/求职材料（绝不入库）----
+*.pptx
+*.ppt
+ppt/
+*面试*
+*演讲*
+*讲稿*
+*追问*
+
+# ---- 语料构建中间产物（由 scripts/make_table_corpus.py 再生）----
+data/corpus_src/

@@ -172,10 +172,10 @@ docs/           设计文档与开发记录
 | 文件 | 内容 |
 |---|---|
 | `docs/DESIGN.md` | 内核四块的设计取舍与踩坑记录 |
-| `docs/AGENT_KERNEL.md` | ReAct 循环 / 四级裁剪 / 熔断 / 断连收口：原理、数字、追问链 |
-| `docs/REDIS.md` | 限流迁 Redis：Lua/TIME/滑窗的原理、追问链、业界对比 |
-| `docs/MCP.md` | MCP Server + Client：stdio/命名规范/生命周期、追问链、业界对比 |
-| `docs/RERANK.md` | cross-encoder 重排：为什么默认关、三版语料对比、增益归零的原因、追问链 |
+| `docs/AGENT_KERNEL.md` | ReAct 循环 / 四级裁剪 / 熔断 / 断连收口：原理、数字、设计权衡 |
+| `docs/REDIS.md` | 限流迁 Redis：Lua/TIME/滑窗的原理、设计权衡、业界对比 |
+| `docs/MCP.md` | MCP Server + Client：stdio/命名规范/生命周期、设计权衡、业界对比 |
+| `docs/RERANK.md` | cross-encoder 重排：为什么默认关、三版语料对比、增益归零的原因、设计权衡 |
 | `docs/STABILITY.md` | 评测稳定性：181 条 × 5 次 = 905 次运行，恒 1 / 不稳定 / 恒 0 三分类，改标注后的二轮对照 |
 | `docs/LATENCY.md` | 延迟归因：LLM 97.7% / 工具 1.7%，TTFT 与总延迟分开看，延迟随步数超线性 |
 | `docs/CONTEXT_ROT.md` | 上下文退化适用性判定：外部 20K token 起点 vs 本项目峰值中位 1268，判定不适用并给出依据 |

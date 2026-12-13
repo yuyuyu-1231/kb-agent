@@ -1,4 +1,4 @@
-# Redis 限流：原理、追问链与业界对比
+# Redis 限流：原理、设计权衡与业界对比
 
 > 对应代码：`app/infra/rate_limit.py`、`app/infra/redis_client.py`、`app/api/auth.py`
 > 复现：
@@ -17,7 +17,7 @@
 这个项目把限流从进程内 deque 迁到 Redis，用 **ZSET + Lua** 做滑动窗口，
 并用**对照实验**证明：2 worker 下通过数从 40 回到 20。
 
-面试时不要把它讲成"我用了 Redis"，要讲成
+不要把它讲成"我用了 Redis"，要讲成
 **"我发现了一个自己写进 README 的缺陷 → 量化它 → 修掉 → 复测"**。
 
 ---
@@ -199,71 +199,7 @@ python scripts/verify_rate_limit.py --backend redis
 
 ---
 
-## 5. 面试追问链与标准答法
-
-### Q1：为什么不用 `INCR + EXPIRE`？
-两个问题。一是两条命令不原子，`EXPIRE` 丢了这个 key 就永不过期，
-用户被**永久限流**；二是固定窗口有边界突发，59 秒和 61 秒能各打满一次。
-所以用 Lua 包住整个"淘汰 + 判断 + 写入"。
-
-### Q2：为什么用 ZSET，不用计数器？
-滑动窗口要按时间淘汰，ZSET 的 score 就是时间戳，
-`ZREMRANGEBYSCORE` 一条命令完成淘汰，`ZCARD` 判断，语义天然对应。
-计数器的近似滑窗（双窗口加权）内存更省，但会多放行一批，
-面试里要能说清"我们选精确，因为量级小"。
-
-### Q3：Redis 挂了怎么办？
-回退进程内限流，并在 `/health` 报 degraded。
-**不是放行**：限流保护的是按量计费的 LLM key，fail-open 等于把账单交出去。
-代价是降级瞬间本地计数从 0 开始，最坏多放行 limit 次。
-
-### Q4：多 worker 时钟不一致怎么办？
-时间取 `redis.call('TIME')`，不用客户端时间。
-客户端时钟快 2 秒会把"未来"记录写进 ZSET，慢 2 秒会让窗口提前重置。
-
-### Q5：为什么不用本地缓存/单机就够了？
-单 worker 下本地确实更快，所以**默认仍然是 process**。
-Redis 只在多 worker/多实例时需要。这也是为什么
-`RATE_LIMIT_BACKEND` 默认 `process`，和 `DB_BACKEND` 默认 sqlite 同理：
-测试和本地开发不能依赖必须起容器的服务。
-
-### Q6：内存会不会爆？
-每个 key 最多 `limit` 个成员，`PEXPIRE=window` 自动回收；
-Redis 配了 `maxmemory 128mb + allkeys-lru` 兜底。
-10k 个活跃 IP × 20 成员 ≈ 10MB 量级。
-
-### Q7：QPS 上限在哪？
-单 key 的 Lua 是 O(limit)（`ZREMRANGEBYSCORE` + `ZCARD`），
-20~60 的额度下微秒级。真正的瓶颈是 Redis 单线程和网络 RTT；
-再往上要分片（按 IP hash）或用本地+全局两级限流。
-
-### Q8：为什么 429 没有 `Retry-After`？
-这是已知缺陷，`tests/test_auth.py` 故意锁住了"现在没有"。
-补一行 header 很容易，但会让前后端契约和面试话术同时变化，
-所以先保持现状并写进文档 —— **不假装它不存在**。
-
-### Q9：怎么证明真的生效？
-对照实验：同一个脚本、同一台机器、同一个额度，
-只改 `--backend`。process 是 40，redis 是 20。
-再加上"停掉 Redis 后仍然 429"的降级验证。
-
-### Q10：为什么 Redis 连接是懒建的？
-`create_app` 是同步的，中间件构造早于 lifespan，不能在那里 await。
-懒连接 + lifespan 探活，既避免 import 阶段绑错事件循环，
-也让"Redis 没起来"不至于让进程起不来。
-
-### Q11：Redis Cluster 下这段 Lua 能跑吗？
-能。只操作一个 key（`kb:rl:{ip}`），天然在同一个 slot。
-如果以后要同时操作"每 IP"和"全局"两个 key，需要 hash tag（`{rl}`）把它们放到同一 slot。
-
-### Q12：为什么不做 RAG 缓存？
-算过：P50 4.4s，缓存省的是几十毫秒，收益 1% 量级，
-却要引入索引版本号、失效策略、命中率监控。
-收益不匹配复杂度，主动不做 —— 这题考的是判断力，不是技术栈。
-
----
-
-## 6. 与业界生产实践的对比
+## 5. 与业界生产实践的对比
 
 | 方案 | 代表 | 算法 | 状态存哪 | 适用 |
 |---|---|---|---|---|
@@ -285,24 +221,11 @@ Redis 配了 `maxmemory 128mb + allkeys-lru` 兜底。
 
 **为什么仍然值得做**：它把一个"已知缺陷"变成了
 "有对照数据、有降级路径、有失败模式说明"的工程结论。
-面试官能追问的每一层，都有代码和数字接着。
+每一层追问，都有代码和数字接着。
 
 ---
 
-## 7. 简历 bullet（可直接粘贴）
-
-> 限流从进程内迁到 Redis：ZSET + Lua 实现原子滑动窗口，时间取 Redis `TIME`
-> 避免多 worker 时钟漂移；2 worker 压测 100 请求，修复前 200×40（额度翻倍），
-> 修复后 200×20，与单 worker 一致；Redis 故障自动降级进程内并上报 degraded。
-
-一句话版（口头）：
-
-> 我把限流从进程内存搬到 Redis，用 Lua 保证原子性、用 Redis TIME 统一时钟；
-> 同一脚本复测，2 个 worker 下通过数从 40 回到 20。
-
----
-
-## 8. 下一步（如果继续演进）
+## 6. 下一步（如果继续演进）
 
 1. `register_script` + EVALSHA（或 Redis Functions），去掉每请求脚本传输；
 2. 加 `Retry-After`，同步改测试与话术；

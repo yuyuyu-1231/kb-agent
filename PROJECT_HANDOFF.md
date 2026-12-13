@@ -7,7 +7,7 @@
 
 ## 0. 一句话背景
 
-大二学生，目标北京大厂 Agent/LLM 应用实习（2027 寒假投递，简历 12 月底定稿），做一个**全新、不依赖 Hello-Agents 框架**的生产级项目：企业知识库 + 工单 Agent。要求能上线、能跑通、能演示，不是 demo。
+做一个**全新、不依赖 Hello-Agents 框架**的生产级项目：企业知识库 + 工单 Agent。要求能上线、能跑通、能演示，不是 demo。
 
 ---
 
@@ -22,7 +22,7 @@
 | **Redis 跨进程限流** | 2026-11-19 完成 | 2 worker 100 请求：修复前 200×40，修复后 200×20 |
 | **MCP Server（stdio）** | 2026-11-19 完成 | 6 个工具可被 Cursor 调用，scripts/mcp_smoke.py PASS |
 | **MCP Client（外部工具）** | 2026-11-19 完成 | mock HR 链路，真模型 2 步查出「剩余 7 天」并落 trace |
-| 面试专题文档 | 已完成 | docs/REDIS.md、docs/MCP.md、docs/AGENT_KERNEL.md |
+| 专题文档（原理/数字/权衡） | 已完成 | docs/REDIS.md、docs/MCP.md、docs/AGENT_KERNEL.md |
 | 自动化测试 | 271 用例 | pytest：266 passed / 5 skipped（Redis 集成用例默认跳过） |
 
 **关键文件**：
@@ -35,14 +35,11 @@
 
 ---
 
-## 1. 用户画像
+## 1. 协作约定
 
 | 项 | 内容 |
 |---|---|
-| 身份 | 大二（2029 届），北京大厂日常实习 |
-| 投递 | 2027 年 1-2 月（寒假）；简历定稿 **2026 年 12 月底** |
-| 技术基础 | All-in-RAG ✅、Hello-Agents 8-12 章 ✅、**力扣 100 题**（继续刷）、**FastAPI 在学** |
-| 沟通偏好 | **逐行代读**、**不要"你项目里有 XX"式指路**、**不迎合要有判断力**、**面试导向** |
+| 沟通偏好 | **逐行代读**、**不要"你项目里有 XX"式指路**、**不迎合要有判断力** |
 
 ---
 
@@ -85,7 +82,7 @@ E:\PythonProject3\kb-agent\
 │   ├── tools/                # 工具层：knowledge / ticket / misc
 │   ├── infra/                # LLM / Embedding / Qdrant / DB / Redis / MCP Client
 │   ├── mcp/                  # MCP Server（导出工具）+ bind（装配）
-│   └── static/               # 单文件前端 + 在线简历
+│   └── static/               # 单文件前端
 ├── harness/                  # Agent 内核（零业务依赖）
 │   ├── loop.py               # ReAct 主循环
 │   ├── context.py            # 四级上下文裁剪
@@ -168,13 +165,12 @@ GET  /health            → 健康检查
 | 11 月第 3 周 | 工单 Agent（分类/优先级/摘要） |
 | 11 月第 4 周 | 优化（标题分块/混合检索）+ 前后对比 |
 | 12 月第 1-2 周 | Docker 部署 + 日志/限流 + 录屏 |
-| 12 月第 3-4 周 | 简历 + 面试题 + 架构分析 |
 
 ---
 
 ## 9. 新会话第一句话（复制给新 AI）
 
-> "先读 E:\PythonProject3\kb-agent\PROJECT_HANDOFF.md，然后我们从最小闭环开始：FastAPI + 文档上传 + 分块 + fastembed + Qdrant + 带引用问答。要求逐行讲解、不要指路式引用、面试导向、每步真实跑通。"
+> "先读 E:\PythonProject3\kb-agent\PROJECT_HANDOFF.md，然后我们从最小闭环开始：FastAPI + 文档上传 + 分块 + fastembed + Qdrant + 带引用问答。要求逐行讲解、不要指路式引用、每步真实跑通。"
 
 ---
 
@@ -184,4 +180,4 @@ GET  /health            → 健康检查
 2. **不要**说"你项目里有 XX 实现"——直接讲透；
 3. **不迎合**：计划有问题直接指出，给具体修正；
 4. **每步验收**：写完必须真实跑通（不允许"理论上可以"）；
-5. **面试导向**：每个功能附带"面试怎么问/怎么答"。
+5. **讲清权衡**：每个功能附带“为什么这么设计、不这么做会坏在哪”。
