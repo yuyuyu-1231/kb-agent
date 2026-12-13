@@ -128,6 +128,40 @@ def rebuild(d: dict, item: dict) -> ItemResult:
     return r
 
 
+def _preserved_known_issues() -> list[str] | None:
+    """从现有 BASELINE.md 里取「已知问题」整段（含子节），取不到返回 None。
+
+    为什么要保留：这一段是**人工判读**——哪条是回退、根因是什么、下一步做什么。
+    rescore 只重算指标，不知道业务上下文。每次重置成模板会把人写的分析冲掉
+    （2026-12-10 和 12-13 各被冲掉过一次，都是手改回来的）。
+
+    边界：从 `## 已知问题` 到下一个二级标题（`## `）为止；
+    `### ` 子节会被包含在内。
+    """
+    if not BASELINE_MD.exists():
+        return None
+    try:
+        lines = BASELINE_MD.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return None
+
+    start = next(
+        (i for i, ln in enumerate(lines) if ln.startswith("## 已知问题")),
+        None,
+    )
+    if start is None:
+        return None
+
+    end = next(
+        (j for j in range(start + 1, len(lines)) if lines[j].startswith("## ")),
+        len(lines),
+    )
+    section = lines[start:end]
+    while section and not section[-1].strip():
+        section.pop()
+    return section
+
+
 def render_baseline_md(out: dict, source: Path) -> str:
     """生成第 4 周优化对比用的基线文档。
 
@@ -212,29 +246,36 @@ def render_baseline_md(out: dict, source: Path) -> str:
     )
     lines.append("")
 
-    lines.append("## 已知问题（第 4 周的优化靶子）")
-    lines.append("")
-    lines.append("| # | 问题 | 影响 |")
-    lines.append("|---|---|---|")
-    lines.append(
-        "| 1 | P95 延迟超过 8s 目标 | 应拒答题平均 10s（多轮检索 + 建单），"
-        "是长尾的主要来源 |"
-    )
-    lines.append(
-        "| 2 | 应拒答率 80% 仅刚好达标 | R02 编造了「期权」，应拒答与幻觉是同一个错误的两个面 |"
-    )
-    lines.append(
-        "| 3 | 3 条幻觉未消除 | D16（20 分钟答成 30-120 分钟规则）、"
-        "D17（用了手册没有的「旷工」）、R02（股权激励编造） |"
-    )
-    lines.append(
-        "| 4 | H13 动作错 | 迟到 4 次 + 病假 2 天，有明确答案却建了单 |"
-    )
-    lines.append(
-        "| 5 | 语料只有 6 页 / 14 个 chunk | 指标方差大，单次运行不能代表稳定性；"
-        "第 3 周应补鲁棒性变体集与多轮重复 |"
-    )
-    lines.append("")
+    # 「已知问题」段保留上一版的人工判读（根因 / 回退项 / 下一步），
+    # 只重算指标、不覆盖分析。取不到时才用下面的默认模板。
+    preserved = _preserved_known_issues()
+    if preserved:
+        lines.extend(preserved)
+        lines.append("")
+    else:
+        lines.append("## 已知问题（第 4 周的优化靶子）")
+        lines.append("")
+        lines.append("| # | 问题 | 影响 |")
+        lines.append("|---|---|---|")
+        lines.append(
+            "| 1 | P95 延迟超过 8s 目标 | 应拒答题平均 10s（多轮检索 + 建单），"
+            "是长尾的主要来源 |"
+        )
+        lines.append(
+            "| 2 | 应拒答率 80% 仅刚好达标 | R02 编造了「期权」，应拒答与幻觉是同一个错误的两个面 |"
+        )
+        lines.append(
+            "| 3 | 3 条幻觉未消除 | D16（20 分钟答成 30-120 分钟规则）、"
+            "D17（用了手册没有的「旷工」）、R02（股权激励编造） |"
+        )
+        lines.append(
+            "| 4 | H13 动作错 | 迟到 4 次 + 病假 2 天，有明确答案却建了单 |"
+        )
+        lines.append(
+            "| 5 | 语料只有 6 页 / 14 个 chunk | 指标方差大，单次运行不能代表稳定性；"
+            "第 3 周应补鲁棒性变体集与多轮重复 |"
+        )
+        lines.append("")
 
     lines.append("## 复现方法")
     lines.append("")
