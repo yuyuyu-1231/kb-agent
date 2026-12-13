@@ -208,6 +208,39 @@ class QdrantStore:
             })
         return hits
 
+    async def scroll_all(self, *, limit: int = 1000) -> list[dict[str, Any]]:
+        """全量拉 chunk（只要 payload，不要向量）。
+
+        用途：混合检索的 BM25 倒排表必须在本地建——Qdrant 只有向量索引，
+        没有词频统计。调用方（Retriever）会把它缓存起来，不是每次检索都调。
+
+        **这是当前规模的权宜之计**：76～88 个 chunk 一次就拉完了；
+        涨到十万级就不应这么做，应该换 Qdrant 稀疏向量或独立 BM25 服务。
+        """
+        out: list[dict[str, Any]] = []
+        offset = None
+        while True:
+            records, offset = await self._client.scroll(
+                collection_name=self.collection,
+                limit=limit,
+                offset=offset,
+                with_payload=True,
+                with_vectors=False,
+            )
+            for record in records:
+                payload = record.payload or {}
+                out.append({
+                    "text": payload.get("text", ""),
+                    "doc_id": payload.get("doc_id", ""),
+                    "doc_name": payload.get("doc_name", ""),
+                    "page_no": payload.get("page_no"),
+                    "section_title": payload.get("section_title", ""),
+                    "chunk_index": payload.get("chunk_index"),
+                })
+            if offset is None:
+                break
+        return out
+
     async def get_page_chunks(self, doc_id: str, page_no: int) -> list[dict[str, Any]]:
         """按 (doc_id, page_no) 取出该页所有 chunk。
 

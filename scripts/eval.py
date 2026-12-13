@@ -78,7 +78,17 @@ SETS = {
     # expected_sources 照抄主集，所以能和其他集用同一套 Recall 口径。
     # 不加进来时 --set all 只跑 151 条，稳定性实验会少算 30 条。
     "oral": ROOT / "data" / "eval_oral.jsonl",
+    # 表格集：专门测“结构化 + 混合检索”。
+    # expected_sources 里 chunk_index 是 null（表格切片数在两套 ingest 下不同），
+    # 所以这两套的召回按 doc_id + page_no 算（见 evaluate_one）。
+    "tables": ROOT / "data" / "eval_tables.jsonl",
+    "wide": ROOT / "data" / "eval_wide.jsonl",
 }
+
+# --set all 只拼接这四套，**不包含表格集**：
+# 181 = 100 + 45 + 6 + 30，与 docs/BASELINE.md 的分母一致。
+# 表格集要单独跑（--set tables / --set wide），否则分母一变，所有历史数字都不可比。
+ALL_SETS = ["main", "robust", "safety", "oral"]
 
 # 评估用的 prompt 直接复用 harness 的默认值。
 # 两处各维护一份会让“评估跑的行为”和“上线跑的行为”分叉，
@@ -97,7 +107,7 @@ def load_eval_set(set_name: str, limit: int | None = None) -> list[dict]:
     供稳定性报告按“集合”分组——不能拿 batch 字段分组，
     因为 batch 是 v1/v2 批次，不是集合名。
     """
-    names = list(SETS) if set_name == "all" else [set_name]
+    names = ALL_SETS if set_name == "all" else [set_name]
     items: list[dict] = []
     for name in names:
         path = SETS[name]
@@ -146,10 +156,15 @@ async def evaluate_one(
         question=item["question"],
     )
     expected_pages = [s["page_no"] for s in item["expected_sources"]]
-    expected_chunks = [s["chunk_index"] for s in item["expected_sources"]]
+    # chunk_index 可能为 null（表格集：切片数在两套 ingest 下不同，不可比）
+    expected_chunks = [
+        s["chunk_index"] for s in item["expected_sources"]
+        if s.get("chunk_index") is not None
+    ]
     r.expected_pages = expected_pages
 
     # ---- L1：单独跑检索，测检索器本身 ----
+    hits: list[dict] = []
     try:
         hits = await retriever.search(item["question"], top_k=5)
         r.retrieved_chunks = [
@@ -161,6 +176,14 @@ async def evaluate_one(
     if expected_chunks:
         for rank, ci in enumerate(r.retrieved_chunks, start=1):
             if ci in expected_chunks:
+                r.recall_hit = True
+                r.reciprocal_rank = 1.0 / rank
+                break
+    elif expected_pages:
+        # 表格集走这条路：chunk_index 不可比，改看“命中的那块是否在期望页上”
+        expected_docs = {s["doc_id"] for s in item["expected_sources"]}
+        for rank, h in enumerate(hits, start=1):
+            if h.get("page_no") in expected_pages and h.get("doc_id") in expected_docs:
                 r.recall_hit = True
                 r.reciprocal_rank = 1.0 / rank
                 break
@@ -189,7 +212,7 @@ async def evaluate_one(
     r.cited_pages = [c.page_no for c in result.citations if c.page_no is not None]
 
     # ---- L2 ----
-    if expected_chunks:
+    if expected_pages:
         r.citation_ok = citation_matches(r.cited_pages, expected_pages)
     # refused 只表示「语言上表达了找不到」，不表示「最终判定为拒答」。
     # 具体算不算误拒由 aggregate() 结合 citation_ok 判断，这样同一个字段
@@ -630,6 +653,7 @@ async def main(
     type_filter: str | None,
     repeat: int = 1,
     stability_dir: str | None = None,
+    hybrid: bool = True,
 ) -> None:
     settings = get_settings()
     items = load_eval_set(set_name, limit)
@@ -669,7 +693,18 @@ async def main(
         vector_store = QdrantStore.from_settings(settings)
 
     await vector_store.ensure_collection()
-    retriever = Retriever.from_infra(embedder, vector_store)
+    # 混合检索默认开；--no-hybrid 时关掉做 A/B 对照。
+    # 注意：两种模式的 chunk 完全一样，只差召回方式——这样对比才是干净的。
+    use_hybrid = hybrid and settings.hybrid_enabled
+    retriever = Retriever.from_infra(
+        embedder,
+        vector_store,
+        hybrid_enabled=use_hybrid,
+        hybrid_alpha=settings.hybrid_alpha,
+        hybrid_candidates=settings.hybrid_candidates,
+    )
+    print(f"[检索] {'混合检索（BM25 + 向量）' if use_hybrid else '纯向量'} "
+          f"alpha={settings.hybrid_alpha} 候选={settings.hybrid_candidates}")
 
     ticket_store = TicketStore(EVAL_TICKET_DB)
     reset_tickets(ticket_store)
@@ -854,6 +889,10 @@ async def main(
             "token_budget": settings.token_budget,
             "top_k": 5,
             "eval_set_size": total,
+            # 召回方式写进报告：纯向量 / 混合是两套口径，不记下来事后分不清
+            "hybrid": use_hybrid,
+            "hybrid_alpha": settings.hybrid_alpha,
+            "hybrid_candidates": settings.hybrid_candidates,
             # 工具数量记进报告：4 → 6 的对比靠这个字段区分
             "tool_count": len(registry),
             "tools": registry.names(),
@@ -936,7 +975,15 @@ if __name__ == "__main__":
         default=None,
         help="稳定性实验输出目录（默认 data/stability）",
     )
+    parser.add_argument(
+        "--no-hybrid",
+        action="store_true",
+        help="关闭混合检索，只跑纯向量（用于 A/B 对照）",
+    )
     args = parser.parse_args()
     asyncio.run(
-        main(args.limit, args.set_name, args.batch, args.type_filter, args.repeat, args.stability_dir)
+        main(
+            args.limit, args.set_name, args.batch, args.type_filter,
+            args.repeat, args.stability_dir, hybrid=not args.no_hybrid,
+        )
     )

@@ -176,6 +176,12 @@ async def lifespan(app: FastAPI):
         # 配置里 0.0 表示“不启用部分重排”，转成 None 让 Reranker 走全量路径。
         # 不能直接传 0.0：那会让 min(gaps) > 0 永远成立，每次都跳过重排。
         rerank_gap_threshold=settings.rerank_gap_threshold or None,
+        # 混合检索：默认开（HYBRID_ENABLED=false 可关）。
+        # BM25 索引在第一次检索时才建（懒加载 + count 变化时重建），
+        # 所以这里不会拖慢启动。
+        hybrid_enabled=settings.hybrid_enabled,
+        hybrid_alpha=settings.hybrid_alpha,
+        hybrid_candidates=settings.hybrid_candidates,
     )
 
     # 存储后端：sqlite（默认）| mysql，靠 DB_BACKEND 切换。

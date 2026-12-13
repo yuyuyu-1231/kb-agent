@@ -147,6 +147,13 @@ class InMemoryVectorStore:
             for s, p in scored[:top_k]
         ]
 
+    async def scroll_all(self, *, limit: int = 1000) -> list[dict[str, Any]]:
+        """全量拉 chunk（与 QdrantStore.scroll_all 对齐，去掉向量）。
+
+        limit 只是为了接口对齐（Qdrant 那边是分页大小），内存版一次给全。
+        """
+        return [{k: v for k, v in p.items() if k != "vector"} for p in self._points]
+
     async def get_page_chunks(self, doc_id: str, page_no: int) -> list[dict[str, Any]]:
         """取某一页的全部 chunk，按 chunk_index 排序。"""
         out = [
