@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import json
 import re
 import shutil
 import sys
@@ -206,6 +207,7 @@ async def run_group(keep_turns: int) -> dict:
 async def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--keep-turns", type=int, default=10)
+    ap.add_argument("--out", default="", help="把结果 JSON 写到这个路径（可选，默认只打印）")
     args = ap.parse_args()
 
     print("=" * 78)
@@ -214,6 +216,14 @@ async def main() -> None:
     print("=" * 78)
 
     result = await run_group(args.keep_turns)
+
+    if args.out:
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(
+            json.dumps(result, ensure_ascii=False, indent=2), encoding="utf-8"
+        )
+        print(f"\n-> {out_path}")
 
     print()
     print(f"keep_turns={result['keep_turns']}  峰值上下文={result['peak_ctx']}  "
