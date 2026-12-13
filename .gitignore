@@ -44,3 +44,6 @@ ppt/
 
 # ---- 语料构建中间产物（由 scripts/make_table_corpus.py 再生）----
 data/corpus_src/
+
+# ---- 运行时缓存（语境前缀，可由脚本重建）----
+data/cache/
