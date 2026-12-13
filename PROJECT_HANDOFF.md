@@ -23,7 +23,7 @@
 | **MCP Server（stdio）** | 2026-11-19 完成 | 6 个工具可被 Cursor 调用，scripts/mcp_smoke.py PASS |
 | **MCP Client（外部工具）** | 2026-11-19 完成 | mock HR 链路，真模型 2 步查出「剩余 7 天」并落 trace |
 | 专题文档（原理/数字/权衡） | 已完成 | docs/REDIS.md、docs/MCP.md、docs/AGENT_KERNEL.md |
-| 自动化测试 | 271 用例 | pytest：266 passed / 5 skipped（Redis 集成用例默认跳过） |
+| 自动化测试 | 314 用例 | pytest：309 passed / 5 skipped（Redis 集成用例默认跳过） |
 
 **关键文件**：
 
@@ -91,7 +91,7 @@ E:\PythonProject3\kb-agent\
 │   ├── mcp.py                # MCPToolSource 协议 + 命名规范化（零 SDK）
 │   ├── memory.py             # 会话记忆（SQLite，10 轮）
 │   └── trace.py              # JSONL trace + 回放
-├── tests/                    # pytest（271 用例）
+├── tests/                    # pytest（314 用例）
 ├── scripts/                  # 评估、验证、MCP mock/smoke、e2e
 ├── docs/                     # DESIGN / REDIS / MCP / AGENT_KERNEL / DEPLOY / EVAL_SET
 ├── data/                     # corpus / SQLite / trace / artifacts（运行时生成）
