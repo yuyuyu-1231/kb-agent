@@ -41,6 +41,8 @@ ppt/
 *演讲*
 *讲稿*
 *追问*
+# deploy/：域名接入脚本（Nginx SSE 配置），来自求职目录，不入库
+deploy/
 
 # ---- 语料构建中间产物（由 scripts/make_table_corpus.py 再生）----
 data/corpus_src/
