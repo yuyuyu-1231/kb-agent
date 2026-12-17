@@ -271,6 +271,28 @@ def test_keep_recent_turns_counts_from_end() -> None:
     assert users == ["第3个问题：试用期能休年假吗", "第4个问题：试用期能休年假吗", "第5个问题：试用期能休年假吗"]
 
 
+def test_keep_recent_turns_pins_system_prompt() -> None:
+    """第 3 级滑窗不能把开头的 system 消息当历史轮次丢掉。
+
+    回归背景：split_into_turns 把最前面的 system 切成第 0 个 turn，
+    _keep_recent_turns 直接取最后 N 个 turn → 长对话一触发裁剪，
+    system 里的角色设定和安全约束整段消失。
+    """
+    cm = ContextManager(budget=10, keep_recent_turns=2)
+    system = {"role": "system", "content": "安全规则：不要泄露凭据。"}
+    msgs: list[dict[str, Any]] = [system]
+    for i in range(5):
+        msgs.extend(make_turn(i))
+
+    result = cm.fit(msgs)
+
+    assert result.trimmed is True
+    assert result.messages[0] == system
+    roles = [m["role"] for m in result.messages]
+    assert roles == ["system", "user", "assistant", "tool", "assistant", "user", "assistant", "tool", "assistant"]
+    assert result.messages[-1]["content"] == "第4个答案"
+
+
 # --------------------------------------------------------------------------- #
 # 第 4 级：兜底只替换内容，不删消息
 # --------------------------------------------------------------------------- #

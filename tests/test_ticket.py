@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import threading
 from pathlib import Path
 
 import pytest
@@ -78,6 +79,43 @@ def test_sequence_continues_after_delete(store: TicketStore) -> None:
     # 即使第一条被删，新号仍应基于当前最大号递增
     third = store.create(title="c", category="其他", priority="P3")
     assert int(third["id"].rsplit("-", 1)[-1]) == 3
+
+
+def test_concurrent_create_no_duplicate_ids(tmp_path: Path) -> None:
+    """20 线程并发建单，全部成功且单号唯一。
+
+    回归背景：默认 SQLite 后端曾用 deferred transaction 包住
+    “SELECT 最大号 → INSERT”，SELECT 不拿写锁，多个线程读到同一个最大号后
+    撞主键。实测 20 线程只成功 2–5 张。修法是 BEGIN IMMEDIATE 提前拿写锁。
+    """
+    store = TicketStore(tmp_path / "tickets.db")
+    n = 20
+    barrier = threading.Barrier(n)
+    ids: list[str] = []
+    errors: list[str] = []
+    lock = threading.Lock()
+
+    def worker(i: int) -> None:
+        barrier.wait()
+        try:
+            record = store.create(title=f"并发{i}", category="其他", priority="P3")
+            with lock:
+                ids.append(record["id"])
+        except Exception as exc:  # noqa: BLE001 - 测试要把失败收集起来报告
+            with lock:
+                errors.append(f"{type(exc).__name__}: {exc}")
+
+    threads = [threading.Thread(target=worker, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+
+    assert errors == []
+    assert len(ids) == n
+    assert len(set(ids)) == n
+    assert sorted(int(i.rsplit("-", 1)[-1]) for i in ids) == list(range(1, n + 1))
+    assert store.stats()["total"] == n
 
 
 # --------------------------------------------------------------------------- #

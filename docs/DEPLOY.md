@@ -125,6 +125,11 @@ Uvicorn running on http://0.0.0.0:8000
 如果看到的是 `[WARN] Redis 不可用（...），限流降级为进程内`，说明 redis 容器没起来：
 服务仍可用，但多 worker 下限流额度会变成 N 倍，`/health` 的 `detail` 也会标 degraded。
 
+如果服务前面有宿主机 nginx（`deploy/setup-domain.sh` 的拓扑），还要确认 uvicorn 信任代理来源。
+镜像已设 `FORWARDED_ALLOW_IPS=127.0.0.1,::1,172.16.0.0/12`（覆盖默认 Docker bridge）：
+没有它时 `--proxy-headers` 不会采用 `X-Forwarded-For`，`scope.client` 全是网关地址，
+“每 IP 限流”会退化成全站共享一个额度。自定义 Docker 网络不在该网段时按实际网关修改。
+
 ```bash
 docker compose ps              # 应有 qdrant / redis / app 三个服务
 docker exec kb-redis redis-cli ping   # 期望 PONG

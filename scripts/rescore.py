@@ -108,6 +108,12 @@ def rebuild(d: dict, item: dict) -> ItemResult:
         ticket_id=d.get("ticket_id"),
         latency_ms=int(d.get("latency_ms") or 0),
         tokens=int(d.get("tokens") or 0),
+        # L4 归因与上下文诊断字段：漏掉会让 rescored summary 全变成 0
+        # （2026-12-17 修复；原报告里其实有值）。
+        llm_ms=int(d.get("llm_ms") or 0),
+        tool_ms=int(d.get("tool_ms") or 0),
+        ttft_ms=d.get("ttft_ms"),
+        max_context_tokens=int(d.get("max_context_tokens") or 0),
         error=d.get("error", ""),
     )
     # ---- 用最新评估集重算三个判定 ----
@@ -229,6 +235,11 @@ def render_baseline_md(out: dict, source: Path) -> str:
             f"{fmt(v['citation_precision'])} | {fmt(v['keypoint_coverage'])} | "
             f"{fmt(v['action_accuracy'])} | {v['avg_steps']} | {v['avg_latency_ms']:.0f}ms |"
         )
+    lines.append("")
+    lines.append(
+        "> 口径：关键点覆盖只统计可答题中未拒答的样本（与 `aggregate()` 共用 "
+        "`_keypoint_coverage()`）；拒答水平单列在应拒答率。"
+    )
     lines.append("")
 
     lines.append("## 成本按终止原因拆分")

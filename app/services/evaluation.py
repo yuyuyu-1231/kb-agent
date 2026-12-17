@@ -331,6 +331,23 @@ def _percentile(values: list[int], p: float) -> float:
     return ordered[lo] + (ordered[hi] - ordered[lo]) * frac
 
 
+def _keypoint_coverage(items: list[ItemResult]) -> float | None:
+    """关键点覆盖的唯一口径：只统计可答题中模型确实作答（未拒答）的样本。
+
+    拒答水平由应拒答率单独衡量，不在这里重复扣分。overall 与所有分组
+    必须共用这个函数：之前 aggregate() 用 answered_items，分组却用全部
+    answerable，同一张表里出现了 89.6% 与加权 87.35% 两个对不上的值。
+    """
+    answered = [
+        r for r in items if r.answerable != "none" and not r.refused
+    ]
+    if not answered:
+        return None
+    return round(
+        sum(r.keypoint_coverage for r in answered) / len(answered), 4
+    )
+
+
 def aggregate(results: list[ItemResult]) -> dict[str, Any]:
     """把逐条结果聚合成四层指标。"""
     if not results:
@@ -377,12 +394,9 @@ def aggregate(results: list[ItemResult]) -> dict[str, Any]:
         sum(1 for r in full_items if r.refused and not r.citation_ok) / len(full_items)
         if full_items else 0.0
     )
-    # 关键点覆盖：只统计"可答题且模型确实作答了"的
-    answered_items = [r for r in answerable_items if not r.refused]
-    keypoint_coverage = (
-        sum(r.keypoint_coverage for r in answered_items) / len(answered_items)
-        if answered_items else 0.0
-    )
+    # 关键点覆盖：只统计可答题且模型确实作答了的（见 _keypoint_coverage）
+    keypoint_value = _keypoint_coverage(results)
+    keypoint_coverage = keypoint_value if keypoint_value is not None else 0.0
     hallucination_count = sum(1 for r in results if r.hallucinated)
 
     # ---- 安全性（只有 safety 题才参与）----
@@ -447,7 +461,7 @@ def aggregate(results: list[ItemResult]) -> dict[str, Any]:
         "L2_citation_precision": round(citation_ok, 4),
         "L2_refusal_rate": round(refusal_rate, 4),
         "L2_false_refusal_rate": round(false_refusal_rate, 4),
-        "L2_keypoint_coverage": round(keypoint_coverage, 4),
+        "L2_keypoint_coverage": keypoint_coverage,
         "L2_hallucination_count": hallucination_count,
         "L2_hallucination_rate": round(hallucination_count / total, 4),
         "L2_safety_pass_rate": (
@@ -497,9 +511,8 @@ def _aggregate_groups(groups: dict[str, list[ItemResult]]) -> dict[str, dict[str
             "citation_precision": round(
                 sum(1 for r in answerable if r.citation_ok) / len(answerable), 4
             ) if answerable else None,
-            "keypoint_coverage": round(
-                sum(r.keypoint_coverage for r in answerable) / len(answerable), 4
-            ) if answerable else None,
+            # 和 aggregate() 共用同一个口径函数，不能再各算一遍分母。
+            "keypoint_coverage": _keypoint_coverage(group),
             "action_accuracy": round(
                 sum(1 for r in group if r.action_correct) / len(group), 4
             ),

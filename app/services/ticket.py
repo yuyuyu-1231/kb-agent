@@ -157,11 +157,18 @@ class TicketStore:
             raise ValueError(f"未知优先级: {priority}，可选: {', '.join(PRIORITIES)}")
 
         now = _now_iso()
-        conn = self._connect()
+        # 必须手动 BEGIN IMMEDIATE。sqlite3 的 `with conn` 默认是 deferred
+        # transaction：SELECT 时不拿写锁，两个并发事务会读到同一个最大号，
+        # 随后 INSERT 撞主键（2026-12-17 实测 20 线程只成功 2–5 张）。
+        # BEGIN IMMEDIATE 在事务开始就拿写锁，让 _next_id 的 SELECT 与
+        # 下面的 INSERT 串行化——和 harness/memory.py 的 append 同一手法。
+        conn = sqlite3.connect(self.db_path, timeout=5.0, isolation_level=None)
+        conn.row_factory = sqlite3.Row
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.execute("PRAGMA synchronous=NORMAL")
         try:
-            # with conn 提供事务边界：_next_id 的 SELECT 和下面的 INSERT
-            # 要么都成功，要么都回滚，不会出现"号被占了但单没建"。
-            with conn:
+            conn.execute("BEGIN IMMEDIATE")
+            try:
                 ticket_id = self._next_id(conn)
                 conn.execute(
                     """
@@ -173,6 +180,10 @@ class TicketStore:
                     (ticket_id, session_id, title.strip(), category, priority,
                      summary, evidence, context_summary, now, now),
                 )
+                conn.commit()
+            except Exception:
+                conn.rollback()
+                raise
         finally:
             conn.close()
 

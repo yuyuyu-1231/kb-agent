@@ -295,11 +295,18 @@ class ContextManager:
         """只保留最近 N 轮，返回被丢弃的轮数。
 
         以轮为单位重建列表（原地替换内容），保证 tool_calls 配对不被打断。
+        开头不属于任何 user 轮的消息（system / developer）是固定前缀，
+        不随滑窗丢弃——否则长对话一触发第 3 级裁剪，角色与安全约束一起消失。
         """
         turns = split_into_turns(messages)
+        prefix: list[dict[str, Any]] = []
+        while turns and turns[0][0].get("role") != "user":
+            prefix.extend(turns.pop(0))
         if len(turns) <= self.keep_recent_turns:
             return 0
-        kept = [msg for turn in turns[-self.keep_recent_turns:] for msg in turn]
+        kept = prefix + [
+            msg for turn in turns[-self.keep_recent_turns:] for msg in turn
+        ]
         dropped = len(turns) - self.keep_recent_turns
         messages[:] = kept
         return dropped

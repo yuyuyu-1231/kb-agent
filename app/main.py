@@ -50,8 +50,7 @@ from app.infra.llm import OpenAILLMClient
 from app.infra.qdrant import QdrantStore
 from app.infra.rate_limit import build_rate_limiter
 from app.mcp.bind import bind_sources
-from app.services.retrieval import Retriever
-from app.services.rerank import Reranker
+from app.services.retrieval import build_retriever
 from app.tools.knowledge import register_knowledge_tools
 from app.tools.misc import register_misc_tools
 from app.tools.ticket import register_ticket_tools
@@ -132,20 +131,6 @@ async def lifespan(app: FastAPI):
     embedder = Embedder.from_settings(settings)
     vector_store = QdrantStore.from_settings(settings)
 
-    # 重排器：只在 RERANK_ENABLED=true 时构造。
-    #
-    # 构造本身不加载模型（Reranker 内部是懒加载 + 锁），所以这里不会拖慢启动；
-    # 真正的模型加载发生在第一次 search() 里的 rerank()。
-    # 但首次请求会因此多等几秒（下 570MB + 初始化 ONNX），
-    # 所以给 /health 加了一个 RERANK_WARMUP 开关（见 docs/RERANK.md）。
-    reranker = Reranker.from_settings(settings) if settings.rerank_enabled else None
-    if reranker is not None:
-        print(
-            f"[RERANK] 已启用：{settings.rerank_model}，"
-            f"召回 {settings.rerank_candidates} 条→重排取 top_k，"
-            f"分差阈值 {settings.rerank_gap_threshold or '不启用（全量重排）'}"
-        )
-
     # 依赖不可用不应该让**进程**起不来。
     #
     # 实测踩过：Docker Desktop 隔夜退出，Qdrant 连不上，
@@ -167,22 +152,15 @@ async def lifespan(app: FastAPI):
     if store_ready:
         await _auto_ingest(settings, embedder, vector_store)
 
-    retriever = Retriever.from_infra(
-        embedder,
-        vector_store,
-        reranker=reranker,
-        rerank_enabled=settings.rerank_enabled,
-        rerank_candidates=settings.rerank_candidates,
-        # 配置里 0.0 表示“不启用部分重排”，转成 None 让 Reranker 走全量路径。
-        # 不能直接传 0.0：那会让 min(gaps) > 0 永远成立，每次都跳过重排。
-        rerank_gap_threshold=settings.rerank_gap_threshold or None,
-        # 混合检索：默认开（HYBRID_ENABLED=false 可关）。
-        # BM25 索引在第一次检索时才建（懒加载 + count 变化时重建），
-        # 所以这里不会拖慢启动。
-        hybrid_enabled=settings.hybrid_enabled,
-        hybrid_alpha=settings.hybrid_alpha,
-        hybrid_candidates=settings.hybrid_candidates,
-    )
+    # Web 与 MCP Server 共用同一个组装函数，避免两个入口的检索配置漂移。
+    # 重排器只在 RERANK_ENABLED=true 时构造；构造本身不加载模型，首次 search 才懒加载。
+    retriever, reranker = build_retriever(settings, embedder, vector_store)
+    if reranker is not None:
+        print(
+            f"[RERANK] 已启用：{settings.rerank_model}，"
+            f"召回 {settings.rerank_candidates} 条→重排取 top_k，"
+            f"分差阈值 {settings.rerank_gap_threshold or '不启用（全量重排）'}"
+        )
 
     # 存储后端：sqlite（默认）| mysql，靠 DB_BACKEND 切换。
     #

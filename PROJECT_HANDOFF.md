@@ -1,7 +1,7 @@
 # 项目交接文档 v3：企业知识库 + 工单 Agent（全新项目）
 
 > 用途：新会话启动时先读本文件，即可获得完整项目背景与约束。
-> 更新日期：2026-11-20（v3：补 Redis 限流、MCP Server/Client、三份专题文档）
+> 更新日期：2026-12-17（v4：补混合检索、修复并发与评估口径，见 0.1）
 
 ---
 
@@ -11,7 +11,7 @@
 
 ---
 
-## 0.1 当前状态（2026-11-20）
+## 0.1 当前状态（2026-12-17）
 
 > 新会话只看这一节也能知道「现在到哪一步」。详细设计见 docs/ 下的专题文档。
 
@@ -23,7 +23,9 @@
 | **MCP Server（stdio）** | 2026-11-19 完成 | 6 个工具可被 Cursor 调用，scripts/mcp_smoke.py PASS |
 | **MCP Client（外部工具）** | 2026-11-19 完成 | mock HR 链路，真模型 2 步查出「剩余 7 天」并落 trace |
 | 专题文档（原理/数字/权衡） | 已完成 | docs/REDIS.md、docs/MCP.md、docs/AGENT_KERNEL.md |
-| 自动化测试 | 314 用例 | pytest：309 passed / 5 skipped（Redis 集成用例默认跳过） |
+| 混合检索 | 已进主线，默认开启 | BM25+向量 alpha=0.8 / 候选 40（`app/services/retrieval.py`） |
+| 本轮修复 | 2026-12-17 | SQLite 工单发号并发竞态、滑窗保留 system、rescore 保留 L4 字段、关键点覆盖统一口径、MCP 与 Web 共用检索组装、代理信任配置 |
+| 自动化测试 | 319 用例 | pytest：314 passed / 5 skipped（MySQL/Redis 真集成用例默认跳过） |
 
 **关键文件**：
 
@@ -91,7 +93,7 @@ E:\PythonProject3\kb-agent\
 │   ├── mcp.py                # MCPToolSource 协议 + 命名规范化（零 SDK）
 │   ├── memory.py             # 会话记忆（SQLite，10 轮）
 │   └── trace.py              # JSONL trace + 回放
-├── tests/                    # pytest（314 用例）
+├── tests/                    # pytest（319 用例）
 ├── scripts/                  # 评估、验证、MCP mock/smoke、e2e
 ├── docs/                     # DESIGN / REDIS / MCP / AGENT_KERNEL / DEPLOY / EVAL_SET
 ├── data/                     # corpus / SQLite / trace / artifacts（运行时生成）

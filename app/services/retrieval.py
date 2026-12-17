@@ -316,3 +316,36 @@ class Retriever:
                 "indexed_chunks": len(self._bm25_docs),
             },
         }
+
+
+def build_retriever(
+    settings: Any,
+    embedder: Embedder,
+    store: QdrantStore,
+) -> tuple[Retriever, "Reranker | None"]:
+    """按 Settings 统一组装检索器——Web（main）与 MCP Server 共用。
+
+    以前两个入口各写一遍组装：main 传了 hybrid / rerank 全部配置，
+    MCP Server 只写了 ``Retriever.from_infra(embedder, store)``，
+    结果同一个 search_knowledge 在 Web 是 BM25+向量，在 MCP 却是纯向量。
+    组装只留这一处，新增检索配置就不会再漏掉某个入口。
+    """
+    reranker: "Reranker | None" = None
+    if settings.rerank_enabled:
+        from app.services.rerank import Reranker
+
+        reranker = Reranker.from_settings(settings)
+
+    retriever = Retriever.from_infra(
+        embedder,
+        store,
+        reranker=reranker,
+        rerank_enabled=settings.rerank_enabled,
+        rerank_candidates=settings.rerank_candidates,
+        # 配置里 0.0 表示“不启用部分重排”，转成 None 让 Reranker 走全量路径。
+        rerank_gap_threshold=settings.rerank_gap_threshold or None,
+        hybrid_enabled=settings.hybrid_enabled,
+        hybrid_alpha=settings.hybrid_alpha,
+        hybrid_candidates=settings.hybrid_candidates,
+    )
+    return retriever, reranker

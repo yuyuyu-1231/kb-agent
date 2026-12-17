@@ -137,7 +137,7 @@ python -m uvicorn app.main:app --port 8000
 app/            Web 服务（API / 业务 / 适配）
 harness/        Agent 内核（零业务依赖）
 scripts/        开发与验证工具（评估、语料生成、并发/限流验证、分块追踪）
-tests/          pytest（314 个用例）
+tests/          pytest（319 个用例）
 data/           语料、SQLite、trace、评估报告（运行时生成）
 docs/           设计文档与开发记录
 ```
@@ -161,7 +161,7 @@ docs/           设计文档与开发记录
 |---|---|
 | 限流默认进程内 | `RATE_LIMIT_BACKEND=process` 时多 worker 额度 × N；compose 默认用 `redis` 后端消除该问题（实测放大 **1.00 倍**） |
 | 语料是合成的 | 6 份制度文档，共 148 chunk（其中 2 份为外部下载的真实文档）；真实扫描件、多版本混排未覆盖。线上 Qdrant 仍为扩容前的 54 chunk |
-| Rerank 已实现但默认关闭 | cross-encoder 重排（fastembed + ONNX，不引 torch）；148 片段下增益与 6 秒延迟不成比例，默认 `RERANK_ENABLED=false`。混合检索未做 |
+| 混合检索已进主线，Rerank 默认关闭 | BM25+向量混合检索默认开启（`alpha=0.8` / 候选 40）；cross-encoder 重排（fastembed + ONNX，不引 torch）148 片段下增益与 6 秒延迟不成比例，默认 `RERANK_ENABLED=false` |
 | 无多 Agent 编排 | MCP Server + Client 已落地（stdio）；仍是单 Agent 循环，多 Agent 协作未做 |
 | 演示口令是共享的 | 非产品级鉴权，真实场景需要用户体系与按用户配额 |
 

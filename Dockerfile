@@ -46,6 +46,12 @@ ENV PYTHONUNBUFFERED=1 \
     # 容器里必须监听 0.0.0.0，否则宿主机访问不到
     PYTHONPATH=/app
 
+# uvicorn 的 --proxy-headers 只信任 forwarded_allow_ips 里的对端（默认仅
+# 127.0.0.1/::1）。compose 下 nginx 在宿主机，容器看到的对端是 Docker
+# bridge 网关（172.16.0.0/12），不设的话所有访客共用同一个 scope.client，
+# “每 IP 限流”会退化成全站一份额度。
+ENV FORWARDED_ALLOW_IPS=127.0.0.1,::1,172.16.0.0/12
+
 # ---- 依赖（单独一层，改代码时不用重装）----
 COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt

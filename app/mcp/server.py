@@ -58,7 +58,7 @@ from app.infra.db_stores import build_ticket_store  # noqa: E402
 from app.infra.embedding import Embedder  # noqa: E402
 from app.infra.qdrant import QdrantStore  # noqa: E402
 from app.mcp.export import to_mcp_result, to_mcp_tool  # noqa: E402
-from app.services.retrieval import Retriever  # noqa: E402
+from app.services.retrieval import build_retriever  # noqa: E402
 from app.tools.knowledge import register_knowledge_tools  # noqa: E402
 from app.tools.misc import register_misc_tools  # noqa: E402
 from app.tools.ticket import register_ticket_tools  # noqa: E402
@@ -87,7 +87,9 @@ def build_registry() -> tuple[ToolRegistry, QdrantStore]:
 
     embedder = Embedder.from_settings(settings)
     store = QdrantStore.from_settings(settings)
-    retriever = Retriever.from_infra(embedder, store)
+    # 和 Web 入口共用同一个组装函数，否则 MCP 的 search_knowledge
+    # 会退回纯向量（2026-12-17 修复）。
+    retriever, _ = build_retriever(settings, embedder, store)
     tickets = build_ticket_store(settings)
 
     registry = ToolRegistry()
