@@ -65,7 +65,7 @@ def tokenize(text: str) -> list[str]:
 
 
 class BM25Index:
-    """极简 BM25（k1=1.5, b=0.75，Lucene 默认参数）。
+    """极简 BM25（项目自选 k1=1.5, b=0.75；Lucene 默认是 k1=1.2, b=0.75）。
 
     结构：行号 -> token 列表。行号与调用方给的 chunks 列表一一对应，
     查完用行号回表拿原文，不复制正文。

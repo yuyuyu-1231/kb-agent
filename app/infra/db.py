@@ -104,11 +104,13 @@ class SQLiteDialect:
         ]
 
     def ddl_extra(self) -> list[str]:
-        """SQLite 不需要序列表。
+        """SQLite 不通过 dialect 建序列表。
 
-        为什么：SQLite 的写是**串行**的（写事务持有库级写锁），
-        所以「查最大序号 + 插入」天然不会撞；MySQL 没这个保证，
-        见 MySQLTicketStore._next_id 的注释。
+        2026-12-17 更正：旧注释说“SQLite 的写串行，所以查最大序号+插入
+        天然不会撞”——这是错的。默认 `with conn` 是 deferred transaction，
+        SELECT 时不拿写锁，20 线程并发仍会撞主键。
+        SQLite 的发号原子性由 `TicketStore.create` 里的 `BEGIN IMMEDIATE`
+        保证（见 app/services/ticket.py），不需要 sequences 表。
         """
         return []
 

@@ -1215,8 +1215,12 @@ Duplicate entry 'T-20261113-0003' for key 'tickets.PRIMARY'
 事务在这里**保护不了**任何东西——事务隔离保证的是“看到一致的快照”，
 而两个事务看到同一个快照，结果就是算出同一个号。
 
-**SQLite 没这个问题**：它的写是串行的（写事务持库级写锁），
-所以 SQLite 版保持原实现，不需要序列表。这也是两个后端实现不完全对称的原因。
+**SQLite 也有同类问题（2026-12-17 更正）**：旧结论说“SQLite 的写是串行的，
+所以查最大号 + 插入天然不会撞”是错的。串行的是写事务，默认 `with conn`
+是 deferred transaction，SELECT 时不拿写锁；20 线程实测默认 SQLite 后端只成功
+2–5 张，其余撞 `UNIQUE constraint failed: tickets.id`。现在 SQLite 版
+`TicketStore.create` 用 `BEGIN IMMEDIATE` 把查最大号 + INSERT 包成写事务
+（20/20 成功），不需要 sequences 表。MySQL 仍用下面的序列表 + 行锁。
 
 #### 新实现：序列表 + 行锁
 

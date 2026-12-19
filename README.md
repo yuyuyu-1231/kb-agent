@@ -160,8 +160,8 @@ docs/           设计文档与开发记录
 | 限制 | 说明 |
 |---|---|
 | 限流默认进程内 | `RATE_LIMIT_BACKEND=process` 时多 worker 额度 × N；compose 默认用 `redis` 后端消除该问题（实测放大 **1.00 倍**） |
-| 语料是合成的 | 6 份制度文档，共 148 chunk（其中 2 份为外部下载的真实文档）；真实扫描件、多版本混排未覆盖。线上 Qdrant 仍为扩容前的 54 chunk |
-| 混合检索已进主线，Rerank 默认关闭 | BM25+向量混合检索默认开启（`alpha=0.8` / 候选 40）；cross-encoder 重排（fastembed + ONNX，不引 torch）148 片段下增益与 6 秒延迟不成比例，默认 `RERANK_ENABLED=false` |
+| 语料是合成的 | 6 份制度文档，共 88 chunk / 33 页（4 份原制度 54 + 2 份表格 34；其中 2 份为外部下载的真实文档）；真实扫描件、多版本混排未覆盖。线上 Qdrant 仍为扩容前的 54 chunk（历史 148 chunk 是 v3/v4 实验快照） |
+| 混合检索已进主线，Rerank 默认关闭 | BM25+向量混合检索默认开启（`alpha=0.8` / 候选 40）；cross-encoder 重排（fastembed + ONNX，不引 torch）增益随语料增大衰减（54 片段 +2.3pt → 148+30 口语题 0），默认 `RERANK_ENABLED=false` |
 | 无多 Agent 编排 | MCP Server + Client 已落地（stdio）；仍是单 Agent 循环，多 Agent 协作未做 |
 | 演示口令是共享的 | 非产品级鉴权，真实场景需要用户体系与按用户配额 |
 

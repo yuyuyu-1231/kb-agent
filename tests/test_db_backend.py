@@ -65,7 +65,7 @@ def test_mysql_ddl_has_sequences_table() -> None:
 
 
 def test_sqlite_needs_no_sequence_table() -> None:
-    """SQLite 不需要发号器：它的写是串行的，天然不会撞号。"""
+    """SQLite 不靠 dialect 的序列表：TicketStore.create 自己用 BEGIN IMMEDIATE 发号。"""
     assert SQLiteDialect().ddl_extra() == []
 
 
