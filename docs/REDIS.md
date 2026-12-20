@@ -142,15 +142,14 @@ socket_timeout 设 3 秒的话，Redis 卡住时每个请求都要先等 3 秒�
 
 - 前缀让"清测试数据 / 区分环境"能按前缀批量处理（脚本里用 SCAN，不用 KEYS）；
 - TTL 保证空闲 IP 自动消失，不会永久占内存；
-- `maxmemory 128mb + allkeys-lru` 是兜底：内存满了淘汰最久未用的 key，
-  而不是写入失败；
+- `maxmemory 128mb + allkeys-lru` 是**内存保护，不是限流额度准确性的兜底**：内存满时淘汰最久未用的 key，避免 Redis 直接 OOM；代价是可能把仍在窗口内的 `kb:rl:<IP>` 也淘汰掉——这个 IP 的计数归零，下次又会拿到整份额度。TTL 只管空闲过期，挡不住 LRU。当前 Redis 只存限流 key（没有 RAG 缓存），所以不会有别的业务 key 挤它；严格保证额度准确需要限流单独实例 + `noeviction`。
 - 单 key 单 slot，天然兼容 Redis Cluster（不会 CROSSSLOT）。
 
 ### 2.9 我们没做的两件事（要主动说）
 
 1. **EVALSHA**：`redis.eval()` 每次都把整段 Lua 发过去（约 700 B）。
    当前 QPS 下可以忽略；上量后应改 `register_script` / Redis Functions（7.0）。
-2. **RAG 缓存**：算过账。P50 4.4s 里 LLM 占绝大部分，
+2. **RAG 缓存**：算过账。当前 12-13 主集 P50 3.57s / P95 7.09s，LLM 耗时占绝大部分（`L4_llm_ratio=0.9928`）；旧版此处写的 P50 4.4s 是 11 月历史快照。
    embedding + 检索只有几十毫秒，缓存命中最多省 1%，却要引入
    索引版本号和失效策略。**收益不匹配复杂度，所以主动不做。**
 

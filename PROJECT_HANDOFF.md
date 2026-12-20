@@ -17,7 +17,7 @@
 
 | 能力 | 状态 | 证据 |
 |---|---|---|
-| 核心闭环（上传→检索→引用→工单） | 已上线 | 公网 demo 54 chunk（本地语料已扩到 6 份 / 148 chunk，线上待重灌） |
+| 核心闭环（上传→检索→引用→工单） | 已上线 | 公网 demo 54 chunk（本地语料已扩到 6 份 / 33 页 / 88 chunk，线上待重灌；148 chunk 只是历史实验） |
 | MySQL / SQLite 双后端 | 已完成 | 20 线程并发建单验证 |
 | **Redis 跨进程限流** | 2026-11-19 完成 | 2 worker 100 请求：修复前 200×40，修复后 200×20 |
 | **MCP Server（stdio）** | 2026-11-19 完成 | 6 个工具可被 Cursor 调用，scripts/mcp_smoke.py PASS |
@@ -49,7 +49,7 @@
 
 - ✅ **全新项目，零 hello_agents 依赖**——自己搭 FastAPI 分层 + 自己的 RAG/Agent 循环
 - ✅ **Embedding：本地 BGE（用 `fastembed`，不用 torch）**
-- ✅ **前端：Gradio**
+- ✅ **前端：原生单文件 HTML/CSS/JS**（Gradio 在计划里评估过，最终未采用；requirements 里只有被注释掉的历史备注）
 - ❌ 不做：Hello-Agents 第 13/15 章、Pi、TradingAgent、ai-agent-book 评估、SFT/GRPO 训练、用户系统/支付/多租户/K8s
 
 ---
@@ -64,9 +64,9 @@
 | 向量库 | **Qdrant**（Docker：`docker run -p 6333:6333 qdrant/qdrant`） |
 | 缓存/限流 | **Redis 7**（ZSET + Lua 滑动窗口，跨进程限流） |
 | 工具协议 | **MCP**（Server：stdio 导出；Client：外部工具挂进 ReAct） |
-| 文档解析 | **MarkItDown** |
+| 文档解析 | **PyMuPDF 文本解析 + pdfplumber 表格结构化**（MarkItDown 只做过选型评估，未接入） |
 | 分块/检索/Agent/评估 | **自己写**（核心贡献点） |
-| 前端 | **Gradio / 单文件 HTML** |
+| 前端 | **单文件 HTML + 原生 JavaScript**（无前端框架） |
 
 ---
 
@@ -114,7 +114,8 @@ python-multipart
 openai
 qdrant-client
 fastembed
-markitdown
+pymupdf
+pdfplumber>=0.11,<1.0
 httpx
 pytest
 redis>=5,<7          # 限流（RATE_LIMIT_BACKEND=redis 时使用）
@@ -143,7 +144,7 @@ redis>=5,<7          # 限流（RATE_LIMIT_BACKEND=redis 时使用）
 ## 7. 第一步：最小闭环（2-3 小时）
 
 ```
-POST /documents/upload  → PDF → MarkItDown → 分块 → fastembed → Qdrant
+POST /documents/upload  → PDF → PyMuPDF/pdfplumber → 分块 → fastembed → Qdrant
 POST /qa/ask            → 提问 → 检索 → 带引用回答
 GET  /health            → 健康检查
 ```

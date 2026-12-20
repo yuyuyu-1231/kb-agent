@@ -207,7 +207,7 @@ def render_baseline_md(out: dict, source: Path) -> str:
     lines.append(row("L1", "Recall@5", f"{s['L1_recall_at_5']:.1%}", "> 70%", s["L1_recall_at_5"] > 0.70))
     lines.append(row("L1", "MRR", f"{s['L1_mrr']:.3f}", "—", True))
     lines.append(row("L2", "引用准确率", f"{s['L2_citation_precision']:.1%}", "> 90%", s["L2_citation_precision"] > 0.90))
-    lines.append(row("L2", "应拒答率", f"{s['L2_refusal_rate']:.1%}", "> 80%", s["L2_refusal_rate"] >= 0.80))
+    lines.append(row("L2", "应拒答率", f"{s['L2_refusal_rate']:.1%}", "> 80%", s["L2_refusal_rate"] > 0.80))
     lines.append(row("L2", "误拒率", f"{s['L2_false_refusal_rate']:.1%}", "越低越好", s["L2_false_refusal_rate"] < 0.05))
     lines.append(row("L2", "关键点覆盖", f"{s['L2_keypoint_coverage']:.1%}", "—", True))
     lines.append(row("L2", "幻觉条数", f"{s['L2_hallucination_count']} / {s['total']}", "0", s["L2_hallucination_count"] == 0))
@@ -273,7 +273,7 @@ def render_baseline_md(out: dict, source: Path) -> str:
             "是长尾的主要来源 |"
         )
         lines.append(
-            "| 2 | 应拒答率 80% 仅刚好达标 | R02 编造了「期权」，应拒答与幻觉是同一个错误的两个面 |"
+            "| 2 | 应拒答率 80.0% 未达到严格 >80% 目标（按 ≥80 的宽口径才刚好过线） | R02 编造了「期权」，应拒答与幻觉是同一个错误的两个面 |"
         )
         lines.append(
             "| 3 | 3 条幻觉未消除 | D16（20 分钟答成 30-120 分钟规则）、"
